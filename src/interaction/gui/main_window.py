@@ -26,11 +26,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.contracts.ui_messages import CommandReply, DEFECT_PROJECT_ACTION, POSE_HISTORY_ACTIONS, TaskEvent
+from core.contracts.ui_messages import CommandReply, DEFECT_PROJECT_ACTION, POSE_HISTORY_ACTIONS
 from core.contracts.model_messages import MODEL_DISPLAY_CONTROL, ModelDisplayNotice, ModelUpdated, PcaUpdated
 from core.contracts.thickness_messages import THICKNESS_GENERATE, THICKNESS_IMPORT, thickness_enabled
 
 from .actions import MENU_OBJECT_NAMES, build_action_registry
+from .path_csv_export import PathCsvExport
 from .file_import_dialog import FileImportDialog
 from .log_panel import LogPanel
 from .panels.workbench_panels import WorkbenchPanels
@@ -64,12 +65,10 @@ class _UiLoader(QUiLoader):
 
 
 class MainWindow(QMainWindow):
-    """ORTPSS 主窗口，使用同一组控件装配普通和预览模式。"""
+    """ORTPSS 主工作台。"""
 
     # 成果显示信号（跨线程安全：显示回调可能来自线程处理器）
     _display_signal = Signal(object)
-    preview_data_directory_requested = Signal()
-    workbench_closed = Signal()
 
     def __init__(
         self,
@@ -82,16 +81,18 @@ class MainWindow(QMainWindow):
         *,
         mode: str = "normal",
     ) -> None:
+        if mode != "normal":
+            raise ValueError("mode must be normal")
         super().__init__(parent)
         self._log_service = log_service
         self._biz = business
         self._ii = input_interactor
         self._oi = output_interactor
         self._display = display
-        self._mode = mode
         self._closing = False
         self._model_versions: dict[str, int] = {}
         self._pending_model_draws: dict[str, ModelUpdated] = {}
+        self._deferred_pose_geometry: dict[str, ModelUpdated] = {}
         self._model_draw_retries: dict[str, tuple[int, int]] = {}
         self._model_draw_retry_limit = 3
         self._model_draw_retry_timer = QTimer(self)
@@ -127,8 +128,7 @@ class MainWindow(QMainWindow):
 
         # 7. 资源监控面板（交互层组件，主窗口视图菜单勾选显示；默认隐藏）
         self._resource_panel = ResourceMonitorPanel()
-        if self._mode == "normal":
-            self._resource_panel.set_request_callback(self._request_resource_snapshot)
+        self._resource_panel.set_request_callback(self._request_resource_snapshot)
         self._resource_dock = QDockWidget("诊断 · 资源监控", self)
         self._resource_dock.setObjectName("resourceMonitorDock")
         self._resource_dock.setWidget(self._resource_panel)
@@ -143,8 +143,7 @@ class MainWindow(QMainWindow):
 
         # 联动：视口拾取模型 -> 面板选中对应行 + 发起 pca 请求；面板选中行 -> 视口高亮模型；
         # 三维球拖拽（平移 / 旋转）松手 -> model_transform 信号落地
-        if self._mode == "normal":
-            self._viewport.set_pick_callback(self._on_model_picked)
+        self._viewport.set_pick_callback(self._on_model_picked)
         self._resource_panel.set_select_callback(self._on_panel_model_selected)
         self._viewport.set_transform_callback(self._on_gizmo_transform)
         self._viewport.set_drag_feedback_callback(
@@ -238,23 +237,21 @@ class MainWindow(QMainWindow):
         self._selection_label = QLabel("未选择对象", self)
         self._selection_label.setMaximumWidth(240)
         self.statusBar().addPermanentWidget(self._selection_label)
-        if self._mode == "preview":
-            badge = QLabel("界面预览 / 样例数据 · 工件坐标（mm）", self)
-            badge.setStyleSheet("background: #fff1c2; color: #553604; padding: 6px; font-weight: bold;")
-            self._viewport_container.layout().insertWidget(0, badge)
-        mode_label = "界面预览 / 样例数据" if self._mode == "preview" else "普通模式"
-        self.statusBar().addPermanentWidget(QLabel(mode_label, self))
+        self.statusBar().addPermanentWidget(QLabel("普通模式", self))
         self._controller = WorkbenchController(
-            self, self._ii, self._viewport, mode=self._mode, tree=panels.project_tree,
+            self, self._ii, self._viewport, tree=panels.project_tree,
             properties=panels.properties, layers=panels.layers, path_points=panels.path_points,
             tasks=panels.tasks, selection_label=self._selection_label, on_live_select=self._set_selection,
             resources=self._resource_panel, on_release=self._remove_released_model,
             pose_context_available=self._pose_context_available,
         )
+        self._controller.pose_preview_rejected.connect(self._restore_pose_preview)
+        self._controller.pose_preview_changed.connect(self._show_deferred_pose_geometry)
+        self._viewport.model_drag_changed.connect(self._on_model_drag_changed)
         self._model_display = WorkbenchModelDisplay(self, self._controller, self._viewport)
-        self._action_registry = build_action_registry(self, include_preview=self._mode == "preview")
+        self._action_registry = build_action_registry(self)
         self._thickness = None
-        if self._mode == "normal" and thickness_enabled():
+        if thickness_enabled():
             thickness_panel = ThicknessPanel(self)
             dock = self._dock("膜厚测量", "thicknessDock", thickness_panel, area.BottomDockWidgetArea)
             self.tabifyDockWidget(path_dock, dock)
@@ -262,21 +259,26 @@ class MainWindow(QMainWindow):
             self._workbench_docks["view.thickness"] = dock
             self._thickness = WorkbenchThickness(self, self._controller, self._viewport, thickness_panel, dock)
             self._controller.availability_changed.connect(self._thickness.sync)
+            self._controller.pose_preview_changed.connect(self._thickness.pose_preview_changed)
             self._thickness.sync()
+        self._path_csv = PathCsvExport(
+            self, self._controller._surface_paths, self._controller.state, self._action_registry.actions,
+            settings_factory=lambda: QSettings("ORTPSS", "workbench-normal"),
+        )
+        self._controller.path_csv_requested.connect(self._path_csv.open)
         self._connect_workbench_actions()
         self._history_shortcuts = []
-        if self._mode == "normal":
-            for key, direction in (("Ctrl+Z", "undo"), ("Ctrl+Y", "redo"), ("Ctrl+Shift+Z", "redo")):
-                shortcut = QShortcut(QKeySequence(key), self)
-                shortcut.setAutoRepeat(False)
-                shortcut.activated.connect(lambda direction=direction: self._move_workbench_history(direction))
-                self._history_shortcuts.append(shortcut)
-            undo_session = self._controller._undo_session
-            self._viewport.camera_interaction_started.connect(lambda label: undo_session.begin_camera(label, self._viewport))
-            self._viewport.camera_interaction_finished.connect(lambda: undo_session.end_camera(self._viewport))
-            self._viewport.camera_interaction_cancelled.connect(
-                lambda: undo_session.end_camera(self._viewport, cancelled=True),
-            )
+        for key, direction in (("Ctrl+Z", "undo"), ("Ctrl+Y", "redo"), ("Ctrl+Shift+Z", "redo")):
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.setAutoRepeat(False)
+            shortcut.activated.connect(lambda direction=direction: self._move_workbench_history(direction))
+            self._history_shortcuts.append(shortcut)
+        undo_session = self._controller._undo_session
+        self._viewport.camera_interaction_started.connect(lambda label: undo_session.begin_camera(label, self._viewport))
+        self._viewport.camera_interaction_finished.connect(lambda: undo_session.end_camera(self._viewport))
+        self._viewport.camera_interaction_cancelled.connect(
+            lambda: undo_session.end_camera(self._viewport, cancelled=True),
+        )
         actions = self._action_registry.actions
         self._resource_panel.set_release_action(actions["resource.release"])
         panels.tasks.set_cancel_action(actions["task.cancel"])
@@ -285,14 +287,12 @@ class MainWindow(QMainWindow):
         QApplication.instance().focusChanged.connect(self._on_shortcut_focus_changed)
         self._resource_dock.visibilityChanged.connect(self._sync_operation_actions)
         self._sync_operation_actions()
-        self._settings = QSettings("ORTPSS", f"workbench-{self._mode}")
+        self._settings = QSettings("ORTPSS", "workbench-normal")
         self._default_layout = self.saveState(1)
         if geometry := self._settings.value("geometry"):
             self.restoreGeometry(geometry)
         if layout := self._settings.value("layout"):
             self.restoreState(layout, 1)
-        if self._mode == "preview":
-            self._resource_dock.hide()
         if self._display is not None:
             self._display.set_sink(self._forward_display)
         self._controller.start()
@@ -307,6 +307,7 @@ class MainWindow(QMainWindow):
     def _connect_workbench_actions(self) -> None:
         menus = {title: self.findChild(QMenu, name) for title, name in MENU_OBJECT_NAMES.items()}
         self._action_registry.add_to_menus({title: menu for title, menu in menus.items() if menu})
+        menus["导出"].aboutToShow.connect(self._path_csv.sync)
         toolbar = self.findChild(QToolBar, "workbenchToolBar")
         self._action_registry.add_to_toolbar(toolbar)
         for spec in self._action_registry.specs:
@@ -317,18 +318,13 @@ class MainWindow(QMainWindow):
                 action.setVisible(False)
                 continue
             if action_id in {"import.workpiece", "view.resource_monitor", "view.pca_ball", "view.edit_pca"}:
-                if self._mode == "preview":
-                    action.setEnabled(False)
-                    action.setStatusTip("界面预览不使用真实 STL、PCA 或资源监控")
                 continue
-            if action_id == "preview.data_directory":
-                action.triggered.connect(lambda _checked=False: self.preview_data_directory_requested.emit())
+            if action_id in ("export.path_csv", "export.path_csv_directory"):
+                action.triggered.connect(lambda _checked=False, aid=action_id: self._path_csv.open(aid))
             elif action_id == THICKNESS_IMPORT:
                 action.triggered.connect(self._thickness.open_import)
             elif action_id == THICKNESS_GENERATE:
                 action.triggered.connect(self._thickness.open_generate)
-            elif action_id == "preview.close":
-                action.triggered.connect(self.close)
             elif action_id in self._workbench_docks:
                 self._connect_dock_toggle(action, self._workbench_docks[action_id])
             elif action_id == "view.reset_layout":
@@ -339,8 +335,6 @@ class MainWindow(QMainWindow):
                 action.triggered.connect(
                     lambda _checked=False, aid=action_id, text=spec.text: self._controller.dispatch(aid, text)
                 )
-        if self._mode != "preview" and (preview_menu := menus["预览"]) is not None:
-            self.menuBar().removeAction(preview_menu.menuAction())
 
     @staticmethod
     def _connect_dock_toggle(action: QAction, dock: QDockWidget) -> None:
@@ -361,9 +355,13 @@ class MainWindow(QMainWindow):
                 self._display_signal.emit(content)
 
     def closeEvent(self, event: Any) -> None:
+        if not self._closing and self._path_csv.defer_close():
+            event.ignore()
+            return
         if not self._closing and self.isVisible() and not self._controller.confirm_model_history_close():
             event.ignore()
             return
+        self._path_csv.shutdown()
         if self._thickness is not None:
             self._thickness.close()
         self._model_display.close()
@@ -383,13 +381,8 @@ class MainWindow(QMainWindow):
         self._model_draw_retry_timer.stop()
         self._model_draw_retries.clear()
         self._pending_model_draws.clear()
+        self._deferred_pose_geometry.clear()
         super().closeEvent(event)
-        if event.isAccepted():
-            self.workbench_closed.emit()
-
-    def reload_preview(self) -> None:
-        """Reload the sample scene in a preview workbench."""
-        self._controller.load_preview("sample")
 
     # ------------------------------------------------------------------
     # 资源监控面板（视图菜单勾选显示；快照经成果通路回传后转发）
@@ -410,11 +403,16 @@ class MainWindow(QMainWindow):
         actions[DEFECT_PROJECT_ACTION].setEnabled(self._controller.projection_available(DEFECT_PROJECT_ACTION))
         self._sync_pose_actions()
 
+    def show_path_points(self) -> None:
+        dock = self._workbench_docks["view.path_table"]
+        dock.show()
+        dock.raise_()
+
     def _sync_pose_actions(self) -> None:
         for action_id in POSE_HISTORY_ACTIONS:
             self._action_registry.actions[action_id].setEnabled(self._controller.can_change_pose(action_id))
         history = self._controller._undo_session.history
-        available = self._mode == "normal" and self._pose_context_available()
+        available = self._pose_context_available()
         for direction, verb, key in (("undo", "撤销", "Ctrl+Z"), ("redo", "重做", "Ctrl+Y")):
             action = self._action_registry.actions[f"history.{direction}"]
             record = history.next_record(direction)
@@ -452,6 +450,7 @@ class MainWindow(QMainWindow):
         else:
             self._model_versions[block] = retained_version
         self._pending_model_draws.pop(block, None)
+        self._deferred_pose_geometry.pop(block, None)
         self._model_draw_retries.pop(block, None)
         if self._current_block == block:
             self._set_selection(None)
@@ -617,13 +616,15 @@ class MainWindow(QMainWindow):
         self._viewport.set_pose_edit_active(False)
         self.statusBar().showMessage("位姿编辑已结束", 3000)
 
-    def _apply_model_transform(self, matrix: list[float]) -> None:
+    def _apply_model_transform(self, matrix: list[float], *, preview=False) -> None:
         """统一落地入口：经 model_transform 信号分层应用 4x4 矩阵。"""
         block = self._current_block
         if block is None:
             self.statusBar().showMessage("请先导入模型", 3000)
             return
-        self._controller.submit("model.transform", {"block": block, "matrix": matrix})
+        request = self._controller.submit("model.transform", {"block": block, "matrix": matrix}, pose_preview=preview)
+        if preview and request is None:
+            self._controller.pose_preview_rejected.emit(block)
 
     def _on_gizmo_transform(self, matrix: list[float]) -> None:
         """三维球拖拽落地：以累积 4x4 矩阵经 model_transform 信号分层应用。
@@ -631,7 +632,28 @@ class MainWindow(QMainWindow):
         服务层单任务读-变-写（位姿固化进顶点 + 重算 PCA）后经成果通路
         重渲染，actor 重建、三维球按新 pca 重绘；期间视口保持拖拽预览位姿。
         """
-        self._apply_model_transform(matrix)
+        self._apply_model_transform(matrix, preview=True)
+        self._controller.end_pose_preview()
+
+    def _on_model_drag_changed(self, active: bool) -> None:
+        if active and self._current_block is not None:
+            self._controller.begin_pose_preview(self._current_block)
+        elif not active:
+            self._controller.end_pose_preview()
+
+    def _show_deferred_pose_geometry(self, block: str) -> bool:
+        result = self._deferred_pose_geometry.get(block)
+        if result is None or not self._controller.pose_preview_allows_geometry(block, result.version):
+            return False
+        self._deferred_pose_geometry.pop(block)
+        self._display_model(result)
+        return True
+
+    def _restore_pose_preview(self, block: str) -> None:
+        if not self._show_deferred_pose_geometry(block):
+            self._viewport.restore_committed_transform(block)
+        if block == self._current_block and self._pca_cache is not None and self._pose_dialog is not None:
+            self._pose_dialog.update_pca(self._pca_cache)
 
     def _draw_pca_ball(self, pca: dict) -> None:
         """依据 pca（质心 / 主轴 / 方差）绘制三维球。"""
@@ -702,20 +724,10 @@ class MainWindow(QMainWindow):
         if isinstance(content, ModelDisplayNotice):
             self._model_display.accept(content)
             return
-        if (isinstance(content, TaskEvent)
-                and content.status in {"failed", "cancelled"}
-                and content.diagnostics.get("action_id") == "model.transform"):
-            block = content.diagnostics.get("block")
-            if isinstance(block, str):
-                self._viewport.restore_committed_transform(block)
-                if block == self._current_block and self._pca_cache is not None and self._pose_dialog is not None:
-                    self._pose_dialog.update_pca(self._pca_cache)
         thickness = getattr(self, "_thickness", None)
         if thickness is not None and thickness.handle_result(content):
             return
         if self._closing or self._controller.handle_result(content):
-            return
-        if self._mode != "normal":
             return
         if isinstance(content, PcaUpdated):
             if content.block != self._current_block or content.request != self._pca_request:
@@ -762,6 +774,12 @@ class MainWindow(QMainWindow):
                 return
         if retained and result.version <= retained[2]:
             return
+        if not self._controller.pose_preview_allows_geometry(result.block, result.version):
+            deferred = self._deferred_pose_geometry.get(result.block)
+            if deferred is None or result.version >= deferred.version:
+                self._deferred_pose_geometry[result.block] = result
+            return
+        self._deferred_pose_geometry.pop(result.block, None)
         if result.version > minimum:
             self._model_display.discard(result.block, version=result.version - 1)
         previous = self._pending_model_draws.get(result.block)
@@ -808,6 +826,7 @@ class MainWindow(QMainWindow):
         self._viewport.set_model_visible(result.block, entity.get("visible", True))
         if self._thickness is not None:
             self._thickness.geometry_ready(result)
+        self._controller._surface_paths.geometry_ready(result)
         return mesh.n_cells
 
     def _render_committed_model(self, result: ModelUpdated, *, select: bool, fit: bool = False) -> None:
@@ -835,6 +854,7 @@ class MainWindow(QMainWindow):
             self._set_selection(result.source, result.block)
         self._viewport.render()
         self._log_model_ready(result.block, result.version, cells)
+        self._controller.pose_preview_geometry_installed(result.block, result.version)
 
     def _log_model_ready(self, block, version, cells, **details):
         if self._log_service is not None:

@@ -99,7 +99,6 @@ class WorkbenchThickness:
         self._generate_dialog = None
         self._preview = None
         self._query = False
-        self._suspended = None
         self._closed = False
         self._service_used = False
         panel.import_requested.connect(self.open_import)
@@ -111,7 +110,6 @@ class WorkbenchThickness:
         panel.table.cellClicked.connect(self._raw_table_clicked)
         dock.visibilityChanged.connect(self._dock_visibility)
         viewport.thickness_pick = self.layers.pick
-        viewport.model_drag_changed.connect(self._drag_changed)
 
     @property
     def _history(self):
@@ -202,7 +200,7 @@ class WorkbenchThickness:
         mesh = self._matching_geometry(target, exact) if exact is not None else None
         self._refresh_layers()
         self.layers.set_legend_target(block)
-        self.layers.set_query_target(block if mesh is not None and self._query and self._suspended != block else None)
+        self.layers.set_query_target(block if mesh is not None and self._query and not self.controller.pose_preview_active(block) else None)
         available = self.controller._capabilities
         can_import = bool(target and available.get(THICKNESS_IMPORT) and available[THICKNESS_IMPORT].available)
         can_generate = bool(mesh is not None and available.get(THICKNESS_GENERATE) and available[THICKNESS_GENERATE].available)
@@ -233,8 +231,6 @@ class WorkbenchThickness:
             self.panel.status.setToolTip(tooltip)
 
     def geometry_ready(self, result):
-        if self._suspended == result.block:
-            self._suspended = None
         self._meshes[result.block] = (result.version, result.workpiece_frame_id, ref(result.mesh))
         self.sync()
 
@@ -281,24 +277,34 @@ class WorkbenchThickness:
                     else:
                         self._layer_keys[block] = key
             if block in self._layer_keys:
-                shown = row.get("visible", True) and self._suspended != block
+                shown = row.get("visible", True) and not self.controller.pose_preview_active(block)
                 self.layers.set_visibility(block, shown and group.raw_visible, shown and group.field_visible)
 
     def _install_layers(self, block, group, mesh):
         anchors = group.anchors
-        raw_xyz = raw_ids = vertices = faces = values = None
+        raw_xyz = raw_ids = raw_normals = vertices = faces = values = None
         if anchors is not None:
             raw_ids = np.flatnonzero((anchors.face_index >= 0) & np.asarray([
                 row.thickness_um is not None and not row.issues for row in group.measurement.preview.batch.rows
             ]))
-            raw_xyz = np.einsum("ij,ijk->ik", anchors.barycentric[raw_ids], mesh.vertices[anchors.vertex_ids[raw_ids]])
+            tri = mesh.vertices[anchors.vertex_ids[raw_ids]]
+            raw_xyz = np.einsum("ij,ijk->ik", anchors.barycentric[raw_ids], tri)
+            raw_normals = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
         if group.field is not None:
             field = group.field.field
-            faces, values = field.faces, field.values_um
+            faces, values = np.array(field.faces, copy=True), field.values_um
             vertex_faces = np.empty(len(field.vertices_mm), dtype=np.int64)
             vertex_faces[faces.ravel()] = np.repeat(field.source_face, 3)
             vertices = np.einsum("ij,ijk->ik", field.source_barycentric, mesh.vertices[mesh.faces[vertex_faces]])
-        self.layers.set_layers(block, raw_xyz=raw_xyz, raw_indices=raw_ids, field_vertices=vertices,
+            # Keep field topology aligned with the source STL winding.  This is
+            # display-only; field.faces remains untouched for sampling/calculation.
+            bary = field.source_barycentric[faces]
+            # Signed 2D area in each source triangle's barycentric coordinates
+            # determines whether the displayed cell winding agrees with it.
+            edge_a, edge_b = bary[:, 1] - bary[:, 0], bary[:, 2] - bary[:, 0]
+            flip = edge_a[:, 0] * edge_b[:, 1] - edge_a[:, 1] * edge_b[:, 0] < 0
+            faces[flip, 1], faces[flip, 2] = faces[flip, 2].copy(), faces[flip, 1].copy()
+        self.layers.set_layers(block, raw_xyz=raw_xyz, raw_normals=raw_normals, raw_indices=raw_ids, field_vertices=vertices,
                                field_triangles=faces, field_values=values, raw_visible=group.raw_visible,
                                field_visible=group.field_visible)
         self.viewport.render()
@@ -312,7 +318,7 @@ class WorkbenchThickness:
             return None
         state = self.controller.state
         return gateway.create(action, project_id=state.project_id, ui_generation=state.generation,
-                              mode=state.mode, payload=payload)
+                              payload=payload)
 
     def _control(self, operation):
         if self._service_used:
@@ -475,14 +481,6 @@ class WorkbenchThickness:
         self.sync()
 
     def handle_result(self, result):
-        if self._suspended is not None and isinstance(result, CommandReply):
-            if result.action_id == "model.transform" and result.status == "rejected":
-                self.viewport.restore_committed_transform(self._suspended)
-                self._drag_changed(False)
-        if self._suspended is not None and isinstance(result, TaskEvent):
-            if (result.status in {"failed", "cancelled"} and result.diagnostics.get("block") == self._suspended
-                    and result.diagnostics.get("action_id") == "model.transform"):
-                self._drag_changed(False)
         if isinstance(result, CommandReply) and result.action_id in THICKNESS_ACTIONS:
             if result.status == "rejected":
                 self._failed(result.request_id, result.message)
@@ -577,9 +575,9 @@ class WorkbenchThickness:
             self._panel_key = None
             self.sync()
 
-    def _drag_changed(self, active):
-        self._suspended = self.window._current_block if active else None
-        self.sync()
+    def pose_preview_changed(self, block):
+        if block == self.window._current_block or block in self._layer_keys:
+            self.sync()
 
     def _raw_table_clicked(self, row, _column):
         target = self._target()

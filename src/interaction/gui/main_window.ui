@@ -114,11 +114,6 @@
           <string>帮助(&amp;H)</string>
         </property>
       </widget>
-      <widget class="QMenu" name="menuPreview">
-        <property name="title">
-          <string>预览(&amp;P)</string>
-        </property>
-      </widget>
       <addaction name="menuProject" />
       <addaction name="menuEdit" />
       <addaction name="menuImport" />
@@ -130,7 +125,6 @@
       <addaction name="menuExport" />
       <addaction name="menuTask" />
       <addaction name="menuHelp" />
-      <addaction name="menuPreview" />
     </widget>
     <widget class="QStatusBar" name="statusbar" />
     <action name="act_import_stl">

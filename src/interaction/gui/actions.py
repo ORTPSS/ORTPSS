@@ -75,6 +75,8 @@ _ROWS = [
     ("三维球", "view.edit_pca", "编辑 PCA", "local"),
     ("库管理", "library.quality", "质量标准库…", "business"),
     ("库管理", "library.process", "工艺知识库…", "business"),
+    ("导出", "export.path_csv", "导出轨迹点 CSV…", "local"),
+    ("导出", "export.path_csv_directory", "轨迹 CSV 默认目录…", "local"),
     ("导出", "export.settings", "导出设置…", "business"),
     ("导出", "export.preview", "导出预览…", "business"),
     ("导出", "export.execute", "执行导出", "business"),
@@ -86,10 +88,6 @@ _ROWS = [
     ("帮助", "settings.preferences", "显示偏好…", "local"),
     ("帮助", "account.login", "登录…", "business"),
     ("帮助", "account.session", "会话信息…", "business"),
-    ("预览", "preview.sample", "载入样例场景", "local"),
-    ("预览", "preview.empty", "切换空场景", "local"),
-    ("预览", "preview.data_directory", "设置测试数据目录…", "local"),
-    ("预览", "preview.close", "关闭预览", "local"),
 ]
 ACTION_SPECS = tuple(ActionSpec(action_id, text, route, menu) for menu, action_id, text, route in _ROWS)
 OLD_NAMES = {
@@ -102,7 +100,7 @@ MENU_OBJECT_NAMES = {
     "工程": "menuProject", "编辑": "menuEdit", "导入": "menuImport", "判定": "menuRegion",
     "规划": "menuPlanning", "路径": "menuPath", "视图": "menuView",
     "库管理": "menuLibrary", "导出": "menuExport", "任务": "menuTask",
-    "帮助": "menuHelp", "三维球": "menuPcaBall", "预览": "menuPreview",
+    "帮助": "menuHelp", "三维球": "menuPcaBall",
 }
 _SHORTCUTS = {
     "project.new": "Ctrl+N",
@@ -116,11 +114,11 @@ _SHORTCUTS = {
 
 
 class ActionRegistry:
-    def __init__(self, window: Any, existing_actions: dict[str, QAction] | None = None, *, include_preview: bool = True):
+    def __init__(self, window: Any, existing_actions: dict[str, QAction] | None = None):
         self.actions: dict[str, QAction] = {}
         self.specs = tuple(
             spec for spec in ACTION_SPECS
-            if spec.menu is not None and (include_preview or spec.menu != "预览")
+            if spec.menu is not None
         )
         existing_actions = existing_actions or {}
         for spec in self.specs:
@@ -154,6 +152,6 @@ class ActionRegistry:
             toolbar.addAction(self.actions[action_id])
 
 
-def build_action_registry(window, existing_actions=None, *, include_preview: bool = True):
-    return ActionRegistry(window, existing_actions, include_preview=include_preview)
+def build_action_registry(window, existing_actions=None):
+    return ActionRegistry(window, existing_actions)
 

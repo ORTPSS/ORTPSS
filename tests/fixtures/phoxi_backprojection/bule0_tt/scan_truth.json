@@ -1,0 +1,198 @@
+{
+  "fixture_id": "phoxi-bule0_tt-scan",
+  "method": "Native organized-cloud measurements at held-out nonvertex pixels, transformed to the workpiece/table frame.",
+  "max_position_error_mm": 2.0,
+  "expected_scene_status": "partial",
+  "points": [
+    {
+      "annotation_id": "rim_near_P0",
+      "status": "hit",
+      "pixel": [
+        875,
+        642
+      ],
+      "raw_uv_px": [
+        875,
+        642
+      ],
+      "xyz_mm": [
+        127.60597398843063,
+        99.09530457325378,
+        113.32226164492982
+      ],
+      "measured_camera_xyz_mm": [
+        -144.43772888183594,
+        -60.557186126708984,
+        1996.787353515625
+      ]
+    },
+    {
+      "annotation_id": "rim_near_P1",
+      "status": "hit",
+      "pixel": [
+        887,
+        962
+      ],
+      "raw_uv_px": [
+        887,
+        962
+      ],
+      "xyz_mm": [
+        -148.4881588649274,
+        82.89836869422545,
+        106.65771144489983
+      ],
+      "measured_camera_xyz_mm": [
+        -134.7462158203125,
+        215.8664093017578,
+        2002.3369140625
+      ]
+    },
+    {
+      "annotation_id": "rim_near_P2",
+      "status": "hit",
+      "pixel": [
+        1091,
+        962
+      ],
+      "raw_uv_px": [
+        1091,
+        962
+      ],
+      "xyz_mm": [
+        -141.5677934953025,
+        -94.01772544092216,
+        105.16675692193976
+      ],
+      "measured_camera_xyz_mm": [
+        41.2073974609375,
+        213.5812530517578,
+        1982.7276611328125
+      ]
+    },
+    {
+      "annotation_id": "rim_near_P3",
+      "status": "hit",
+      "pixel": [
+        1083,
+        634
+      ],
+      "raw_uv_px": [
+        1083,
+        634
+      ],
+      "xyz_mm": [
+        138.34585679026068,
+        -80.73210554595941,
+        115.08202830219255
+      ],
+      "measured_camera_xyz_mm": [
+        34.1175422668457,
+        -66.58431243896484,
+        1973.5919189453125
+      ]
+    },
+    {
+      "annotation_id": "floor_near_P0",
+      "status": "hit",
+      "pixel": [
+        923,
+        710
+      ],
+      "raw_uv_px": [
+        923,
+        710
+      ],
+      "xyz_mm": [
+        69.91549212095804,
+        69.0442578455384,
+        35.61833913191728
+      ],
+      "measured_camera_xyz_mm": [
+        -106.85433959960938,
+        -2.0995523929595947,
+        2070.539306640625
+      ]
+    },
+    {
+      "annotation_id": "floor_near_P1",
+      "status": "hit",
+      "pixel": [
+        931,
+        890
+      ],
+      "raw_uv_px": [
+        931,
+        890
+      ],
+      "xyz_mm": [
+        -90.76205942598028,
+        58.36094855165975,
+        31.79965349151803
+      ],
+      "measured_camera_xyz_mm": [
+        -99.97348022460938,
+        158.8026580810547,
+        2073.559814453125
+      ]
+    },
+    {
+      "annotation_id": "floor_near_P2",
+      "status": "hit",
+      "pixel": [
+        1047,
+        886
+      ],
+      "raw_uv_px": [
+        1047,
+        886
+      ],
+      "xyz_mm": [
+        -83.42789472355454,
+        -45.91736741659386,
+        32.018583158365935
+      ],
+      "measured_camera_xyz_mm": [
+        3.691394329071045,
+        154.2017059326172,
+        2060.901611328125
+      ]
+    },
+    {
+      "annotation_id": "floor_near_P3",
+      "status": "hit",
+      "pixel": [
+        1039,
+        706
+      ],
+      "raw_uv_px": [
+        1039,
+        706
+      ],
+      "xyz_mm": [
+        76.16736345977104,
+        -35.17466275364083,
+        36.94594478486643
+      ],
+      "measured_camera_xyz_mm": [
+        -3.4086287021636963,
+        -5.620137691497803,
+        2056.790771484375
+      ]
+    },
+    {
+      "annotation_id": "outside_scan",
+      "status": "miss",
+      "pixel": [
+        100,
+        100
+      ],
+      "raw_uv_px": [
+        100,
+        100
+      ],
+      "xyz_mm": null
+    }
+  ],
+  "contours": []
+}

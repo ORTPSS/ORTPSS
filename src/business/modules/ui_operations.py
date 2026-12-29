@@ -3,6 +3,7 @@
 from dataclasses import replace
 
 from core.contracts.model_messages import MODEL_DISPLAY_CONTROL
+from core.contracts.surface_path import SURFACE_PATH_ACTION, PathParameters, input_digest
 from core.contracts.thickness_messages import THICKNESS_GENERATE, THICKNESS_IMPORT
 from core.contracts.ui_messages import (
     DEFECT_IMPORT_ACTION, DEFECT_PROJECT_ACTION, POSE_HISTORY_ACTIONS,
@@ -11,6 +12,14 @@ from core.contracts.ui_messages import (
 )
 
 from .ui_shell import reply_to
+
+
+def surface_path_dependency_ready():
+    try:
+        from shapely import geos_version, set_precision  # also loads the native geometry library
+    except (ImportError, OSError):
+        return False
+    return geos_version >= (3, 10, 0) and callable(set_precision)
 
 
 def workbench_operations(biz):
@@ -215,6 +224,36 @@ def workbench_operations(biz):
                 "已提交缺陷贴面任务。" if accepted else "工件正在使用，暂时无法提交贴面任务。")
         return bool(accepted)
 
+    def surface_path(signal):
+        reply = _reply_envelope(signal)
+        if reply is None:
+            return False
+        payload = _payload(signal)
+        block, frame = _target(signal, "block"), _target(signal, "workpiece_frame_id")
+        revision = payload.get("mesh_revision")
+        snapshot = payload.get("snapshot")
+        try:
+            if not block or not frame or type(revision) is not int or revision < 1 or not isinstance(snapshot, dict):
+                raise ValueError("请选择已贴面的工件和闭合轮廓。")
+            params = PathParameters(**payload["params"])
+            if not isinstance(snapshot.get("annotation_id"), str) or not snapshot["annotation_id"]:
+                raise ValueError("请选择有效的缺陷轮廓。")
+            if input_digest(snapshot) != payload.get("snapshot_digest"):
+                raise ValueError("规划输入摘要不符，请重新提交。")
+        except (KeyError, TypeError, ValueError, OverflowError) as error:
+            publish(reply, "rejected", str(error))
+            return False
+        context = _request_context(signal, reply)
+        context["input_version"] = revision
+        accepted = biz.service_scheduler.send_signal(
+            reply.request_id, "surface_path", block_name=block, workpiece_frame_id=frame,
+            mesh_revision=revision, snapshot=snapshot, snapshot_digest=payload["snapshot_digest"],
+            params=params, request_context=context,
+        )
+        publish(reply, "accepted" if accepted else "rejected",
+                "已提交曲面轨迹规划。" if accepted else "工件正在使用，请稍后重试。")
+        return bool(accepted)
+
     def thickness_action(signal):
         reply = _reply_envelope(signal)
         if reply is None:
@@ -256,6 +295,7 @@ def workbench_operations(biz):
         "model.transform": model_action,
         DEFECT_IMPORT_ACTION: defect_action,
         DEFECT_PROJECT_ACTION: defect_action,
+        **({SURFACE_PATH_ACTION: surface_path} if surface_path_dependency_ready() else {}),
         THICKNESS_IMPORT: thickness_action,
         THICKNESS_GENERATE: thickness_action,
     }

@@ -1,7 +1,7 @@
 """Regression checks for the workbench command and model identity boundaries."""
 from pathlib import Path
 import sys
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -22,7 +22,7 @@ def test_legacy_capability_and_command_reply_share_local_only_reason():
     replies = []
     biz = BusinessScheduler()
     biz.set_output_interactor(OutputInteractor(Display(replies.append)))
-    register_ui_handlers(biz, [], ["view.resource_monitor"], mode="normal")
+    register_ui_handlers(biz, [], ["view.resource_monitor"])
     gateway = CommandGateway(InputInteractor(sink=biz.receive_input))
     gateway.send(gateway.create("workbench.capabilities"))
     capability = replies.pop().payload["capabilities"][0]
@@ -93,7 +93,6 @@ def test_main_window_dispatches_only_typed_results_and_ignores_unknown_geometry_
     view._closing = False
     view._controller = Mock()
     view._controller.handle_result.return_value = False
-    view._mode = "normal"
     view._current_block = "block-a"
     view._pca_request = 7
     view._model_versions = {"block-a": 2}
@@ -153,7 +152,7 @@ def test_accepted_model_command_can_be_finalized_without_pending_leak(monkeypatc
     interactor = Mock()
     interactor.emit_low_frequency.side_effect = lambda signal: sent.append(signal) or True
     controller = WorkbenchController(
-        window, interactor, Mock(plotter=None), mode="normal", tree=panels.project_tree,
+        window, interactor, Mock(plotter=None), tree=panels.project_tree,
         properties=panels.properties, layers=panels.layers, path_points=panels.path_points,
         tasks=panels.tasks, selection_label=QLabel(window), on_live_select=Mock(),
     )
@@ -168,23 +167,81 @@ def test_accepted_model_command_can_be_finalized_without_pending_leak(monkeypatc
     app.processEvents()
 
 
-def test_failed_or_cancelled_transform_resets_drag_preview():
+@pytest.mark.parametrize("completion", ["rejected", "failed", "cancelled"])
+def test_only_the_matching_transform_resets_its_drag_preview(completion):
+    from PySide6.QtWidgets import QApplication, QLabel, QMainWindow
     from core.contracts.ui_messages import TaskEvent
     from interaction.gui.main_window import MainWindow
+    from interaction.gui.panels.workbench_panels import WorkbenchPanels
+    from interaction.gui.workbench_controller import WorkbenchController
+    from interaction.gui.workbench_thickness import WorkbenchThickness
 
+    app = QApplication.instance() or QApplication([])
+    window = QMainWindow()
+    panels = WorkbenchPanels(window)
     view = type("WindowStub", (), {})()
     view._closing = False
-    view._controller = Mock()
-    view._controller.handle_result.return_value = True
-    view._viewport = Mock()
-    view._current_block = "block-a"
+    view._viewport = Mock(plotter=None)
     view._pca_cache = {"center": [0, 0, 0], "axes": [[1, 0, 0]], "values": [1]}
     view._pose_dialog = Mock()
-    event = TaskEvent("r", "t", "p", 0, None, 1, "failed",
-                      diagnostics={"action_id": "model.transform", "block": "block-a"})
-    MainWindow._on_display_gui(view, event)
-    view._viewport.restore_committed_transform.assert_called_once_with("block-a")
-    view._pose_dialog.update_pca.assert_called_once_with(view._pca_cache)
+    interactor = Mock()
+    interactor.emit_low_frequency.return_value = True
+    controller = view._controller = WorkbenchController(
+        window, interactor, view._viewport, tree=panels.project_tree,
+        properties=panels.properties, layers=panels.layers, path_points=panels.path_points,
+        tasks=panels.tasks, selection_label=QLabel(window), on_live_select=Mock(),
+    )
+    thickness = view._thickness = WorkbenchThickness.__new__(WorkbenchThickness)
+    thickness.window = view
+    thickness._pending = {}
+    thickness.sync = Mock()
+    view._deferred_pose_geometry = {}
+    view._show_deferred_pose_geometry = lambda block: MainWindow._show_deferred_pose_geometry(view, block)
+    thickness._layer_keys = {}
+    controller.pose_preview_rejected.connect(lambda block: MainWindow._restore_pose_preview(view, block))
+    controller.pose_preview_changed.connect(thickness.pose_preview_changed)
+
+    def submit(block, *, preview=True):
+        view._current_block = block
+        if preview:
+            MainWindow._on_model_drag_changed(view, True)
+        request = controller.submit("model.transform", {"block": block}, pose_preview=preview)
+        return controller._pending[request]
+
+    def reply(command, status="rejected", *, generation_offset=0):
+        MainWindow._on_display_gui(view, CommandReply(
+            "command_reply", command.request_id, command.action_id, command.project_id,
+            command.ui_generation + generation_offset, status, "live",
+        ))
+
+    try:
+        old = submit("block-a")
+        superseded = submit("block-b")
+        current = submit("block-b")
+        reply(old)
+        reply(old)
+        reply(superseded)
+        reply(submit("block-b", preview=False))
+        reply(current, generation_offset=1)
+        assert controller.pose_preview_active("block-b")
+        view._viewport.restore_committed_transform.assert_called_once_with("block-a")
+        view._pose_dialog.update_pca.assert_not_called()
+
+        if completion == "rejected":
+            reply(current)
+        else:
+            reply(current, "accepted")
+            MainWindow._on_display_gui(view, TaskEvent(
+                current.request_id, current.request_id, current.project_id, current.ui_generation, None,
+                1, completion, diagnostics={"action_id": "model.transform", "block": "block-b",
+                                            "message": "model transform did not commit", "cancellable": False},
+            ))
+        assert not controller.pose_preview_active("block-b")
+        assert view._viewport.restore_committed_transform.call_args_list == [call("block-a"), call("block-b")]
+        view._pose_dialog.update_pca.assert_called_once_with(view._pca_cache)
+    finally:
+        window.close()
+        app.processEvents()
 
 
 def test_restore_committed_transform_resets_model_and_pca_handles():
@@ -246,7 +303,7 @@ def test_resource_snapshot_removal_clears_live_selection(monkeypatch):
     )
     on_select, on_release = Mock(), Mock()
     controller = WorkbenchController(
-        window, None, Mock(plotter=None), mode="normal", tree=panels.project_tree,
+        window, None, Mock(plotter=None), tree=panels.project_tree,
         properties=panels.properties, layers=panels.layers, path_points=panels.path_points,
         tasks=panels.tasks, selection_label=QLabel(window), on_live_select=on_select,
         resources=resources, on_release=on_release,

@@ -11,13 +11,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from business.business_scheduler import BusinessScheduler
 from business.modules.ui_shell import register_ui_handlers
-from core.contracts.ui_messages import CAPABILITIES_ACTION, PREVIEW_SCENE_ACTION, CommandReply
+from core.contracts.ui_messages import CAPABILITIES_ACTION, CommandReply
 from interaction.gui.actions import ACTION_SPECS, MENU_OBJECT_NAMES, OLD_NAMES, build_action_registry
 from interaction.gui.command_gateway import CommandGateway
 from interaction.input.input_interactor import InputInteractor
 from interaction.output.display import Display
 from interaction.output.output_interactor import OutputInteractor
-from main import build_preview_context
 
 
 @pytest.mark.parametrize("action_id", ["project.save", "plan.surface_defect", "export.execute"])
@@ -27,7 +26,7 @@ def test_unavailable_command_replies_once_without_forwarding(action_id):
     replies = []
     biz = BusinessScheduler(service_manager=service)
     biz.set_output_interactor(OutputInteractor(Display(replies.append), writer))
-    register_ui_handlers(biz, [action_id], [], mode="normal")
+    register_ui_handlers(biz, [action_id], [])
     gateway = CommandGateway(InputInteractor(sink=biz.receive_input))
 
     first = gateway.create(action_id, project_id="project", ui_generation=7)
@@ -44,48 +43,17 @@ def test_unavailable_command_replies_once_without_forwarding(action_id):
     writer.write.assert_not_called()
 
 
-def test_preview_uses_sample_source_and_resets_scene():
-    ctx = build_preview_context()
-    assert ctx.svc is None and ctx.throttle is None
-    assert not hasattr(ctx, "file_writer")
-    replies = []
-    ctx.display.set_sink(replies.append)
-    gateway = CommandGateway(ctx.interactor)
-    try:
-        command = gateway.create(PREVIEW_SCENE_ACTION, mode="preview", payload={"scene_id": "sample"})
-        assert gateway.send(command)
-        sample = replies[-1]
-        assert sample.source == "sample" and sample.project_id is None
-        assert sample.payload["project_id"] == "project.sample"
-        assert sample.payload["entities"]
-
-        command = gateway.create(
-            PREVIEW_SCENE_ACTION, mode="preview", project_id=sample.payload["project_id"],
-            ui_generation=1, payload={"scene_id": "empty"},
-        )
-        assert gateway.send(command)
-        empty = replies[-1]
-        assert empty.ui_generation == 1 and empty.project_id == "project.sample"
-        assert empty.payload["project_id"] is None and empty.payload["entities"] == []
-
-        assert gateway.send(gateway.create("import.workpiece", mode="preview")) is False
-        assert (replies[-1].status, replies[-1].source) == ("not_connected", "sample")
-    finally:
-        ctx.log_svc.close()
-
-
 def test_capability_snapshot_reflects_assembly_mode():
-    for mode, expected_reason in [("normal", "local_only"), ("preview", "preview_disabled")]:
-        replies = []
-        biz = BusinessScheduler()
-        biz.set_output_interactor(OutputInteractor(Display(replies.append)))
-        register_ui_handlers(biz, ["export.execute"], ["import.workpiece"], mode=mode)
-        gateway = CommandGateway(InputInteractor(sink=biz.receive_input))
-        assert gateway.send(gateway.create(CAPABILITIES_ACTION, mode=mode))
-        rows = {row["action_id"]: row for row in replies[0].payload["capabilities"]}
-        assert rows["export.execute"]["available"] is False
-        assert rows["import.workpiece"]["available"] is False
-        assert rows["import.workpiece"]["reason_code"] == expected_reason
+    replies = []
+    biz = BusinessScheduler()
+    biz.set_output_interactor(OutputInteractor(Display(replies.append)))
+    register_ui_handlers(biz, ["export.execute"], ["import.workpiece"])
+    gateway = CommandGateway(InputInteractor(sink=biz.receive_input))
+    assert gateway.send(gateway.create(CAPABILITIES_ACTION))
+    rows = {row["action_id"]: row for row in replies[0].payload["capabilities"]}
+    assert rows["export.execute"]["available"] is False
+    assert rows["import.workpiece"]["available"] is False
+    assert rows["import.workpiece"]["reason_code"] == "local_only"
 
 
 @pytest.mark.parametrize("payload", [{"invalid": float("nan")}, {"invalid": object()}])
@@ -108,56 +76,18 @@ def test_action_catalog_registers_each_id_once_and_reuses_legacy_objects(monkeyp
     registry.add_to_menus(menus)
     toolbar = window.findChild(QToolBar, "workbenchToolBar")
     registry.add_to_toolbar(toolbar)
-    assert len(registry.actions) == len(ACTION_SPECS)
+    assert len({spec.action_id for spec in ACTION_SPECS}) == len(ACTION_SPECS)
+    assert registry.actions.keys() == {spec.action_id for spec in ACTION_SPECS if spec.menu is not None}
     for spec in ACTION_SPECS:
-        action = registry.actions[spec.action_id]
-        assert menus[spec.menu].actions().count(action) == 1
+        if spec.menu is not None:
+            assert menus[spec.menu].actions().count(registry.actions[spec.action_id]) == 1
     for action_id, object_name in OLD_NAMES.items():
         assert registry.actions[action_id] is window.findChild(QAction, object_name)
     assert registry.actions["import.workpiece"] in toolbar.actions()
+    assert window.findChild(QMenu, "menuPreview") is None
+    assert not any(action_id.startswith("preview.") for action_id in registry.actions)
     window.close()
     app.processEvents()
-
-
-def test_stale_preview_reply_cannot_restore_previous_scene(monkeypatch):
-    from PySide6.QtWidgets import QApplication, QLabel, QMainWindow
-
-    from business.modules.ui_preview import PreviewSceneHandler
-    from interaction.gui.panels.workbench_panels import WorkbenchPanels
-    from interaction.gui.workbench_controller import WorkbenchController
-
-    app = QApplication.instance() or QApplication([])
-    window = QMainWindow()
-    panels = WorkbenchPanels(window)
-    viewport = Mock(plotter=None)
-    ctx = build_preview_context()
-    captured = []
-
-    def hold_preview(signal):
-        captured.append(signal)
-        return True
-
-    ctx.biz.register_handler(PREVIEW_SCENE_ACTION, hold_preview)
-    controller = WorkbenchController(
-        window, ctx.interactor, viewport, mode="preview", tree=panels.project_tree,
-        properties=panels.properties, layers=panels.layers, path_points=panels.path_points,
-        tasks=panels.tasks, selection_label=QLabel(window), on_live_select=None,
-    )
-    ctx.display.set_sink(controller.handle_result)
-    try:
-        controller.load_preview("sample")
-        controller.load_preview("empty")
-        handler = PreviewSceneHandler(ctx.biz.on_result, ctx.preview_reader.read)
-        assert handler(captured[1])
-        assert handler(captured[0])
-        assert controller.state.generation == 2
-        assert controller.state.entities == {}
-        assert controller.state.project_id is None
-    finally:
-        ctx.display.set_sink(None)
-        ctx.log_svc.close()
-        window.close()
-        app.processEvents()
 
 
 def test_renderer_is_logged_once_after_the_first_visible_frame(monkeypatch):

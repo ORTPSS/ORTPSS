@@ -190,3 +190,23 @@ def test_native_actor_selection_respects_depth_and_nonpickable_overlay(view):
     assert picked == ["defect", "front"]
     assert render_enabled_on_release[-1]
     style.RemoveObserver(observer)
+
+
+def test_resize_updates_pca_with_or_without_orientation_widget(view, monkeypatch):
+    from PySide6.QtGui import QResizeEvent
+
+    view.draw_pca_ball({"center": [0, 0, 0], "axes": [[1, 0, 0], [0, 1, 0], [0, 0, 1]], "values": [3, 2, 1]})
+    renderer = view.plotter.renderer
+    axes_widget = renderer.axes_widget
+    assert axes_widget is not None and view._pca_renderer is not None
+    old_size = view.size()
+    with monkeypatch.context() as missing_axes:
+        missing_axes.setattr(renderer, "axes_widget", None)
+        view.resize(600, 380)
+        # Call directly too: Qt otherwise prints a Python override error and continues.
+        view.resizeEvent(QResizeEvent(view.size(), old_size))
+        assert view._pca_renderer.GetViewport() == pytest.approx(view._corner_viewports()[1])
+    view.resize(680, 435)
+    axes, pca = view._corner_viewports()
+    assert axes_widget.GetViewport() == pytest.approx(axes)
+    assert view._pca_renderer.GetViewport() == pytest.approx(pca)

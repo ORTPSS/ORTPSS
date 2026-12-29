@@ -67,6 +67,7 @@ class DefectProjectionDialog(QDialog):
         self._mesh_path = None
         self._draft_frame_id = None
         self._previous_draft_available = False
+        self._path_issue = None
         self._edit_control = None
         self._edit_original = ""
 
@@ -225,10 +226,12 @@ class DefectProjectionDialog(QDialog):
             return None
         rows = self._input_rows()
         try:
-            signature = scene_signature(self.scene_for_projection())
+            scene = self.scene_for_projection()
+            signature = scene_signature(scene)
         except (TypeError, ValueError):
+            scene = deepcopy(self._scene)
             signature = None
-        return ProjectionDraft(deepcopy(self._scene), self._draft_frame_id,
+        return ProjectionDraft(scene, self._draft_frame_id,
                                str(self._source_path), str(self._mesh_path), QPixmap(self._image),
                                self._image.cacheKey(), rows,
                                self.intrinsics.text(), self.extrinsics.text(), str(self.distortion_model.currentData()),
@@ -577,6 +580,7 @@ class DefectProjectionDialog(QDialog):
         self.projection_requested.emit(scene)
 
     def _changed(self, control=None):
+        self._path_issue = None
         if control is not None:
             before = self._field_text[control]
             self._field_text[control] = control.text()
@@ -654,6 +658,17 @@ class DefectProjectionDialog(QDialog):
                 edges = pixels[1:] + pixels[:1] if ring["closed"] else pixels[1:]
                 for first, second in zip(pixels, edges):
                     painter.drawLine(screen(first), screen(second))
+                if self._path_issue is not None and self._path_issue[:2] == (annotation["id"], ring["id"]):
+                    _, _, edge, start, end = self._path_issue
+                    painter.setPen(QPen(QColor("#ff653f"), 4))
+                    for index, (first, second) in enumerate(zip(pixels, edges)):
+                        if edge is None or edge == index:
+                            a, b = screen(first), screen(second)
+                            if start == end:
+                                painter.drawEllipse(a + (b - a) * start, 5, 5)
+                            else:
+                                painter.drawLine(a + (b - a) * start, a + (b - a) * end)
+                    painter.setPen(QPen(QColor("#fff26e" if highlight else "#46f8fa"), 3 if highlight else 2))
         painter.end()
         self.image.setPixmap(scaled)
 
@@ -666,6 +681,20 @@ class DefectProjectionDialog(QDialog):
             if self._text(row, 0) == annotation_id:
                 self.table.setCurrentCell(row, 0)
                 break
+
+    def show_path_issue(self, annotation, message, location):
+        ring, edge = location.get("ring"), location.get("edge")
+        self._path_issue = (annotation, ring, edge, location.get("start", 0.), location.get("end", 1.))
+        rows = [row for row in range(self._input_row_count())
+                if self._text(row, 0) == annotation and self._text(row, 2) == ring]
+        if rows:
+            self.table.setCurrentCell(rows[min(edge or 0, len(rows) - 1)], 5)
+        else:
+            self.highlight_annotation(annotation)
+        self.set_status(message)
+        self._redraw()
+        self.show()
+        self.raise_()
 
     def set_status(self, text, details=()):
         self.status.setText(text)

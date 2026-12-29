@@ -16,7 +16,7 @@ from core.contracts.model_messages import ModelUpdated
 from core.contracts.ui_messages import DEFECT_PROJECT_ACTION, RESOURCE_RELEASE_ACTION, CommandReply
 from interaction.gui import main_window
 from interaction.gui.defect_projection_dialog import SAMPLE_SCENE
-from interaction.gui.preview_window_session import create_workbench_window
+from interaction.gui.workbench_window import create_workbench_window
 from interaction.gui.workbench_model_display import WorkbenchModelDisplay
 from main import build_app_context
 
@@ -316,7 +316,9 @@ def test_batch_compensates_only_confirmed_children_after_partial_failure(monkeyp
         assert "已补偿" in window.statusBar().currentMessage()
         events = [event for event in controller._live_tasks.values()
                   if event.diagnostics.get("action_id") == "model.pose.history.apply"]
-        operations = [context.svc.task_status(event.task_id)["params"]["pose_operation"][:2] for event in events]
+        tasks = [context.svc.task_status(event.task_id) for event in events]
+        assert all("pose_operation" not in task["params"] for task in tasks)
+        operations = [task["pose_operation"][:2] for task in tasks]
         assert len(operations) == 3 and len(set(operations)) == 3
     finally:
         _finish(app, context, window)

@@ -1,6 +1,7 @@
 """Native Qt/VTK checks for the second phase of workbench history."""
 from time import monotonic, sleep
 
+import numpy as np
 import pytest
 import trimesh
 from PySide6.QtCore import QPoint, QPointF, QSettings, Qt
@@ -9,9 +10,10 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionSlider
 
 from core.contracts.model_messages import ModelUpdated
+from core.contracts.ui_messages import CommandReply, TaskEvent
 from interaction.gui import main_window
-from interaction.gui.preview_window_session import create_workbench_window
-from main import build_app_context, build_preview_context
+from interaction.gui.workbench_window import create_workbench_window
+from main import build_app_context
 
 
 def _wait(app, predicate, timeout=10):
@@ -236,18 +238,6 @@ def test_selection_slider_and_window_isolation(workbench, tmp_path):
     _shortcut(window, redo=True)
     assert slider.value() == value and controller._viewport.projection_opacity("point") == value / 100
 
-    normal_steps = tuple(history.records)
-    preview_context = build_preview_context()
-    preview = create_workbench_window(preview_context, mode="preview")
-    try:
-        _wait(app, lambda: bool(preview._controller.state.entities))
-        preview._controller.load_preview("empty")
-        _wait(app, lambda: not preview._controller.state.entities)
-        assert not _history(preview).records
-        assert tuple(history.records) == normal_steps
-    finally:
-        preview.close()
-        preview_context.log_svc.close()
     window.close()
     reopened = create_workbench_window(context, mode="normal")
     try:
@@ -283,3 +273,99 @@ def test_late_import_does_not_overwrite_explicit_selection_or_camera(workbench, 
     assert [row.label for row in _history(window).records] == [
         "导入 A.stl", "导入 B.stl", "旋转视图",
     ]
+
+
+@pytest.mark.parametrize("second", [
+    None, "click", "escape", "early-click", "early-reject", "submit", "submit-before-reject", "late-cleanup",
+])
+def test_native_gizmo_recovers_only_the_latest_submitted_preview(workbench, tmp_path, monkeypatch, second):
+    app, context, window = workbench
+    controller = window._controller
+    viewport = window._viewport
+    plotter = viewport.plotter
+    request = _import(window, tmp_path / "pose-preview.stl", 0)
+    _wait(app, lambda: request in controller._live_tasks and controller._live_tasks[request].status == "succeeded")
+    block = controller._live_tasks[request].diagnostics["block"]
+    _wait(app, lambda: viewport.has_model(block))
+    window._set_selection("pose-preview.stl", block)
+    window._on_toggle_pca_ball(True)
+    _wait(app, lambda: viewport._pca_renderer is not None)
+    viewport.set_pose_edit_active(True)
+    plotter.setFocus()
+    actor = viewport._models[block]["actor"]
+    x, y, _ = viewport._display_of_world(viewport._pca_renderer, (0, 0, 0))
+    ratio = plotter.devicePixelRatioF()
+    center = QPoint(round(x / ratio), plotter.height() - 1 - round(y / ratio))
+    moved = center + QPoint(40, -24)
+    button = Qt.MouseButton.LeftButton
+    requests = []
+    context.biz.register_handler("model.transform", lambda signal: requests.append(signal) or True)
+    restored = []
+    original_restore = viewport.restore_committed_transform
+
+    def restore(owner):
+        restored.append(owner)
+        return original_restore(owner)
+
+    monkeypatch.setattr(viewport, "restore_committed_transform", restore)
+
+    def matrix():
+        return np.array([[actor.GetMatrix().GetElement(row, col) for col in range(4)] for row in range(4)])
+
+    def press():
+        QTest.mousePress(plotter, button, pos=center)
+        assert viewport.is_dragging()
+
+    def reject(signal):
+        request = signal["request"]
+        window._forward_display(CommandReply(
+            "command_reply", signal["task_id"], signal["kind"], request["project_id"],
+            request["ui_generation"], "rejected", "live", message="test rejection",
+        ))
+        app.processEvents()
+
+    committed = matrix()
+    press()
+    QTest.mouseMove(plotter, moved)
+    QTest.mouseRelease(plotter, button, pos=moved)
+    assert len(requests) == 1 and not viewport.is_dragging()
+    first_preview = matrix()
+    assert not np.allclose(first_preview, committed)
+    first = requests[0]
+
+    if second is not None:
+        press()
+        if second not in {"click", "early-click"}:
+            QTest.mouseMove(plotter, moved)
+            assert not np.allclose(matrix(), first_preview)
+        if second in {"early-click", "early-reject", "submit-before-reject"}:
+            active_preview = matrix()
+            reject(first)
+            assert not restored and matrix() == pytest.approx(active_preview)
+        if second in {"escape", "early-reject"}:
+            QTest.keyClick(plotter, Qt.Key.Key_Escape)
+            assert not viewport.is_dragging()
+        QTest.mouseRelease(plotter, button, pos=center if second in {"click", "early-click"} else moved)
+        assert not viewport.is_dragging()
+
+    if second in {"submit", "submit-before-reject", "late-cleanup"}:
+        assert len(requests) == 2
+        latest_preview = matrix()
+        if second == "late-cleanup":
+            window._forward_display(TaskEvent(
+                first["task_id"], first["task_id"], first["request"]["project_id"], first["request"]["ui_generation"],
+                None, 1, "succeeded", diagnostics={"action_id": first["kind"], "block": block, "message": "已完成"},
+            ))
+            app.processEvents()
+        else:
+            reject(first)
+        assert not restored and matrix() == pytest.approx(latest_preview)
+        latest = requests[1]
+    else:
+        assert len(requests) == 1
+        latest = first
+
+    reject(latest)
+    reject(latest)
+    assert restored == [block]
+    assert matrix() == pytest.approx(committed)

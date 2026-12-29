@@ -9,7 +9,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMenu
 
 from interaction.gui import main_window
-from interaction.gui.preview_window_session import create_workbench_window
+from interaction.gui.workbench_window import create_workbench_window
 from interaction.gui.workbench_model_display import WorkbenchModelDisplay
 from main import build_app_context
 

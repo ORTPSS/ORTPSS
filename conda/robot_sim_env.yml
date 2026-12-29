@@ -9,6 +9,7 @@ dependencies:
   - conda-forge::hpp-fcl
   - pyside6
   - pip:
+    - shapely==2.1.2
     - pyvista==0.48.4
     - pyvistaqt==0.12.0
     - urdf-parser-py==0.0.4

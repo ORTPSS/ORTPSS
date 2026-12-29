@@ -4,6 +4,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .thickness_annotations import add_card, legend_card, paint_card, query_card
+
 
 @dataclass
 class _Layers:
@@ -28,7 +30,7 @@ class ThicknessViewport:
     def _name(block, layer):
         return f"thickness_{layer}_{block}"
 
-    def set_layers(self, block, *, raw_xyz=None, raw_indices=None, field_vertices=None, field_triangles=None,
+    def set_layers(self, block, *, raw_xyz=None, raw_normals=None, raw_indices=None, field_vertices=None, field_triangles=None,
                    field_values=None, raw_visible=True, field_visible=True):
         import pyvista as pv
 
@@ -44,6 +46,8 @@ class ThicknessViewport:
                 )
                 if layers.raw is None:
                     raise RuntimeError("视口尚未就绪")
+                if raw_normals is not None:
+                    self._install_raw_visibility_mapper(layers.raw, cloud, raw_normals)
             if field_triangles is not None and len(field_triangles):
                 mesh = pv.PolyData.from_regular_faces(field_vertices, field_triangles)
                 mesh.point_data["thickness_um"] = field_values
@@ -56,12 +60,44 @@ class ThicknessViewport:
                 )
                 if layers.field is None:
                     raise RuntimeError("视口尚未就绪")
+                # Field faces are aligned to their source STL face before reaching
+                # this renderer; cull their back sides while retaining the depth bias.
+                layers.field.GetProperty().BackfaceCullingOn()
                 # The clipped field lies on the STL surface. Bias only its mapper in depth.
                 layers.field.GetMapper().SetRelativeCoincidentTopologyPolygonOffsetParameters(0, -16)
             self.set_visibility(block, raw_visible, field_visible)
         except Exception:
             self.remove(block)
             raise
+
+    @staticmethod
+    def _install_raw_visibility_mapper(actor, cloud, raw_normals):
+        from vtkmodules.util.numpy_support import numpy_to_vtk
+        from vtkmodules.vtkRenderingOpenGL2 import vtkOpenGLPolyDataMapper
+
+        normals = numpy_to_vtk(np.ascontiguousarray(raw_normals, dtype=np.float32), deep=True)
+        normals.SetName("thickness_normal")
+        cloud.GetPointData().AddArray(normals)
+        mapper = vtkOpenGLPolyDataMapper()
+        mapper.SetInputData(cloud)
+        mapper.ScalarVisibilityOff()
+        mapper.SetRelativeCoincidentTopologyPointOffsetParameter(-4)
+        actor.SetMapper(mapper)
+        mapper.MapDataArrayToVertexAttribute("thicknessNormalMC", "thickness_normal", 0, -1)
+        shader = actor.GetShaderProperty()
+        shader.AddVertexShaderReplacement(
+            "//VTK::PositionVC::Dec", True,
+            "//VTK::PositionVC::Dec\nin vec3 thicknessNormalMC;\n", False,
+        )
+        shader.AddVertexShaderReplacement(
+            "//VTK::PositionVC::Impl", True,
+            "//VTK::PositionVC::Impl\n"
+            "mat4 rows = transpose(MCDCMatrix);\n"
+            "vec3 dx = rows[0].xyz * gl_Position.w - rows[3].xyz * gl_Position.x;\n"
+            "vec3 dy = rows[1].xyz * gl_Position.w - rows[3].xyz * gl_Position.y;\n"
+            "if (dot(cross(dx, dy), thicknessNormalMC) <= 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n",
+            False,
+        )
 
     def set_visibility(self, block, raw_visible, field_visible):
         layers = self._layers.get(block)
@@ -103,10 +139,10 @@ class ThicknessViewport:
             self._query_marker = None
             self.viewport.render()
 
-    def _show_query_marker(self, renderer, point, reading):
+    def _show_query_marker(self, renderer, point, reading, title):
         if self._query_marker is None:
             import pyvista as pv
-            from vtkmodules.vtkRenderingCore import vtkActor, vtkCoordinate, vtkPolyDataMapper, vtkTextActor
+            from vtkmodules.vtkRenderingCore import vtkActor, vtkCoordinate, vtkPolyDataMapper
 
             mapper = vtkPolyDataMapper()
             mapper.SetInputData(pv.PolyData(np.zeros((1, 3))))
@@ -124,26 +160,22 @@ class ThicknessViewport:
 
             anchor = vtkCoordinate()
             anchor.SetCoordinateSystemToWorld()
-            caption = vtkTextActor()
-            caption.PickableOff()
-            caption.UseBoundsOff()
-            caption.SetTextScaleModeToNone()
-            position = caption.GetPositionCoordinate()
-            position.SetCoordinateSystemToDisplay()
-            position.SetReferenceCoordinate(anchor)
-            position.SetValue(14, 13)
-            text = caption.GetTextProperty()
-            text.SetFontSize(15)
-            text.SetColor(.97, .98, 1)
-            text.SetBackgroundColor(.10, .14, .20)
-            text.SetBackgroundOpacity(.94)
-            renderer.AddViewProp(caption)
+            caption = add_card(renderer, anchor)
+            caption.SetLayerNumber(1)
             self._query_marker = renderer, dot, caption, anchor
         _, dot, caption, anchor = self._query_marker
         dot.SetPosition(*point)
         anchor.SetValue(*point)
-        x, y, z = point
-        caption.SetInput(f"{reading or '—'}\nX {x:.5g}  Y {y:.5g}  Z {z:.5g}")
+        scale = self.viewport.plotter.devicePixelRatioF()
+        card = query_card(title, point, reading, scale)
+        paint_card(caption, card)
+        x, y, _ = self.viewport._display_of_world(renderer, point)
+        left, bottom = renderer.GetOrigin()
+        width, height = renderer.GetSize()
+        gap = round(14 * scale)
+        dx = gap if x + gap + card.width() <= left + width else -gap - card.width()
+        dy = gap if y + gap + card.height() <= bottom + height else -gap - card.height()
+        caption.GetPositionCoordinate().SetValue(dx, dy)
         self.viewport.render()
 
     def set_legend_target(self, block):
@@ -158,15 +190,25 @@ class ThicknessViewport:
             actor = None
         if plotter is None or (self._legend[0] if self._legend is not None else None) is actor:
             return
+        renderer = plotter.renderer
         if self._legend is not None:
-            plotter.remove_scalar_bar(self._legend[1], render=False)
+            renderer.RemoveViewProp(self._legend[1])
             self._legend = None
         if actor is not None:
-            constant = layers.constant
-            title = "膜厚（μm）" if constant is None else f"膜厚 {constant:.10g} μm"
-            plotter.add_scalar_bar(title, mapper=actor.GetMapper(), n_labels=5 if constant is None else 0,
-                                  render=False)
-            self._legend = actor, title
+            from vtkmodules.vtkRenderingCore import vtkCoordinate
+
+            scale = plotter.devicePixelRatioF()
+            background = renderer.GetBackground()
+            if renderer.GetGradientBackground():
+                background = tuple((base + top) / 2 for base, top in zip(background, renderer.GetBackground2()))
+            image = legend_card(actor.GetMapper(), layers.constant, scale, background)
+            anchor = vtkCoordinate()
+            anchor.SetCoordinateSystemToNormalizedViewport()
+            anchor.SetValue(1, .5)
+            card = add_card(renderer, anchor)
+            paint_card(card, image)
+            card.GetPositionCoordinate().SetValue(-image.width() - round(16 * scale), -image.height() // 2)
+            self._legend = actor, card
         self.viewport.render()
 
     def pick(self, position, renderer):
@@ -195,8 +237,8 @@ class ThicknessViewport:
             picker.Pick(*position, 0, renderer)
             index = picker.GetPointId()
             if 0 <= index < len(layers.raw_indices):
-                reading = self.on_raw(block, int(layers.raw_indices[index]))
-                return picker.GetPickPosition(), reading
+                row = int(layers.raw_indices[index])
+                return picker.GetPickPosition(), self.on_raw(block, row), f"实测点 #{row + 1}"
             return None
 
         model = self.viewport._models.get(block, {}).get("actor")
@@ -206,8 +248,12 @@ class ThicknessViewport:
         picker.SetTolerance(.0005)
         picker.PickFromListOn()
         picker.AddPickList(model)
-        if not picker.Pick(*position, 0, renderer) or picker.GetCellId() < 0:
+        if not picker.Pick(*position, 0, renderer):
+            return None
+        face = picker.GetCellId()
+        if face < 0:
             return None
         point = picker.GetPickPosition()
-        return point, self.on_face(block, picker.GetCellId(), point)
+        reading = self.on_face(block, face, point)
+        return point, reading, f"{'插值' if reading is not None else '缺测'} · 面 #{face + 1}"
 

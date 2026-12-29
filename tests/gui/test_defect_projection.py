@@ -55,7 +55,7 @@ def test_projection_and_stale_overlay(monkeypatch, tmp_path, scene_name, mesh_na
     from core.contracts.ui_messages import DEFECT_PROJECT_ACTION, RESOURCE_RELEASE_ACTION
     from interaction.gui import main_window
     from interaction.gui.defect_projection_dialog import SAMPLE_SCENE
-    from interaction.gui.preview_window_session import create_workbench_window
+    from interaction.gui.workbench_window import create_workbench_window
     from main import build_app_context
 
     settings = QSettings(str(tmp_path / "workbench.ini"), QSettings.Format.IniFormat)
@@ -218,8 +218,8 @@ def test_projection_state_is_isolated_by_workpiece_frame(monkeypatch, tmp_path):
 
     from core.contracts.ui_messages import DEFECT_IMPORT_ACTION, DEFECT_PROJECT_ACTION, RESOURCE_RELEASE_ACTION
     from interaction.gui import main_window
-    from interaction.gui.defect_projection_dialog import DefectProjectionDialog, SAMPLE_SCENE
-    from interaction.gui.preview_window_session import create_workbench_window
+    from interaction.gui.defect_projection_dialog import SAMPLE_SCENE
+    from interaction.gui.workbench_window import create_workbench_window
     from main import build_app_context
 
     settings = QSettings(str(tmp_path / "workbench.ini"), QSettings.Format.IniFormat)
@@ -235,9 +235,22 @@ def test_projection_state_is_isolated_by_workpiece_frame(monkeypatch, tmp_path):
         wait_for(app, lambda: controller._projection_target() is not None)
         plane_block, _name, _revision, plane_frame, plane_path = controller._projection_target()
         assert Path(plane_path) == plane
-        window._action_registry.actions[DEFECT_PROJECT_ACTION].trigger()
+        project_action = window._action_registry.actions[DEFECT_PROJECT_ACTION]
+        project_action.trigger()
         plane_dialog = controller._projection_dialog
-        assert plane_dialog.load_scene(SAMPLE_SCENE.with_name("scene.json"))
+        validation = []
+        send = controller._gateway.send
+
+        def track_validation(command):
+            accepted = send(command)
+            if command.action_id == DEFECT_IMPORT_ACTION:
+                validation.append(accepted)
+            return accepted
+
+        with monkeypatch.context() as gateway:
+            gateway.setattr(controller._gateway, "send", track_validation)
+            assert plane_dialog.load_scene(SAMPLE_SCENE.with_name("scene.json"))
+        assert validation == [True]
         plane_dialog._add_row("point")
         miss_row = plane_dialog.table.rowCount() - 1
         plane_dialog.table.item(miss_row, 5).setText("0")
@@ -289,10 +302,11 @@ def test_projection_state_is_isolated_by_workpiece_frame(monkeypatch, tmp_path):
         cylinder_block, _name, _revision, cylinder_frame, cylinder_path = controller._projection_target()
         assert Path(cylinder_path) == cylinder
         assert controller._layers.defects.topLevelItemCount() == 0
-        with monkeypatch.context() as chooser:
-            chooser.setattr(DefectProjectionDialog, "choose_scene", lambda self: self.load_scene(SAMPLE_SCENE))
-            window._action_registry.actions[DEFECT_IMPORT_ACTION].trigger()
+        project_action.trigger()
         cylinder_dialog = controller._projection_dialog
+        with monkeypatch.context() as chooser:
+            chooser.setattr(QFileDialog, "getOpenFileName", lambda *_: (str(SAMPLE_SCENE), "JSON (*.json)"))
+            cylinder_dialog.choose_scene()
         assert cylinder_dialog._scene is None
         assert controller._layers.defects.topLevelItemCount() == 0
         assert "未载入缺陷场景" in controller._layers._empty.text()
@@ -305,9 +319,11 @@ def test_projection_state_is_isolated_by_workpiece_frame(monkeypatch, tmp_path):
         assert controller._layers.defects.topLevelItemCount() == 2
 
         controller.select_live_model(plane_block)
+        assert project_action.isEnabled()
         assert controller._projection_result == plane_result
         assert controller._layers.defects.topLevelItemCount() == 2
         controller.select_live_model(cylinder_block)
+        assert project_action.isEnabled()
         assert controller._projection_result == cylinder_result
         assert controller._layers.defects.topLevelItemCount() == 2
 
@@ -365,7 +381,7 @@ def test_brown_conrady_dialog_projects_original_pixels(monkeypatch, tmp_path):
     from core.contracts.ui_messages import DEFECT_PROJECT_ACTION
     from interaction.gui import main_window
     from interaction.gui.defect_projection_dialog import SAMPLE_SCENE
-    from interaction.gui.preview_window_session import create_workbench_window
+    from interaction.gui.workbench_window import create_workbench_window
     from main import build_app_context
 
     settings = QSettings(str(tmp_path / "workbench.ini"), QSettings.Format.IniFormat)

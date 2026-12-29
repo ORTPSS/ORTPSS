@@ -2,13 +2,12 @@
 
 from unittest.mock import Mock
 
-import pytest
-
+from business.modules.ui_operations import surface_path_dependency_ready
 from core.contracts.ui_messages import CAPABILITIES_ACTION, CommandReply, POSE_WORKBENCH_ACTIONS
 from core.contracts.model_messages import MODEL_DISPLAY_CONTROL
 from interaction.gui.actions import ACTION_SPECS
 from interaction.gui.command_gateway import CommandGateway
-from main import build_app_context, build_preview_context
+from main import build_app_context
 
 
 TRAJECTORY_ACTIONS = (
@@ -19,10 +18,11 @@ TRAJECTORY_ACTIONS = (
 CONNECTED_ACTIONS = {
     "import.workpiece", "model.transform", "model.pose.undo", "model.pose.redo",
     "resource.release", "task.cancel", "import.defects", "defect.project",
+    "import.thickness", "thickness.generate",
 }
 UNAVAILABLE_ACTIONS = (
     "project.new", "project.open", "project.save", "project.save_as",
-    "import.thickness", "import.respray_image",
+    "import.respray_image",
     "region.evaluate_micropore", "region.evaluate_thickness", "region.evaluate_defect",
     "region.evaluate_respray", "region.accept", "region.ignore", "region.partition",
     "plan.micropore", "plan.over_thickness", "plan.surface_defect", "plan.respray",
@@ -32,19 +32,17 @@ UNAVAILABLE_ACTIONS = (
 )
 
 
-@pytest.mark.parametrize("mode", ["normal", "preview"])
-def test_workbench_capability_inventory_and_unavailable_commands(mode, monkeypatch):
-    context = build_app_context(max_workers=2) if mode == "normal" else build_preview_context()
+def test_workbench_capability_inventory_and_unavailable_commands(monkeypatch):
+    context = build_app_context(max_workers=2)
     replies = []
     context.display.set_sink(replies.append)
     gateway = CommandGateway(context.interactor)
     send_to_service = Mock()
-    if context.svc is not None:
-        monkeypatch.setattr(context.svc, "receive_signal", send_to_service)
+    monkeypatch.setattr(context.svc, "receive_signal", send_to_service)
     try:
         registered = {spec.action_id for spec in ACTION_SPECS if spec.route == "business"}
         assert registered | {"model.transform"} == CONNECTED_ACTIONS | set(UNAVAILABLE_ACTIONS)
-        query = gateway.create(CAPABILITIES_ACTION, mode=mode)
+        query = gateway.create(CAPABILITIES_ACTION)
         assert gateway.send(query)
         assert len(replies) == 1
         inventory = replies.pop()
@@ -53,7 +51,8 @@ def test_workbench_capability_inventory_and_unavailable_commands(mode, monkeypat
         rows = inventory.payload["capabilities"]
         capabilities = {row["action_id"]: row["available"] for row in rows}
         controls = {MODEL_DISPLAY_CONTROL, *POSE_WORKBENCH_ACTIONS}
-        expected_connected = CONNECTED_ACTIONS | controls if mode == "normal" else set()
+        surface_planning = {"plan.surface_defect"} if surface_path_dependency_ready() else set()
+        expected_connected = CONNECTED_ACTIONS | controls | surface_planning
         expected_inventory = registered | {"model.transform"} | controls
         assert len(rows) == len(capabilities)
         assert capabilities == {
@@ -62,7 +61,7 @@ def test_workbench_capability_inventory_and_unavailable_commands(mode, monkeypat
 
         for action_id in sorted(set(capabilities) - expected_connected):
             command = gateway.create(
-                action_id, mode=mode, project_id="project.sample", entity_ids=("block.1",),
+                action_id, project_id="project", entity_ids=("block.1",),
                 ui_generation=4, input_version=1, payload={"point_id": "p.001"},
             )
             assert not gateway.send(command), action_id
@@ -70,57 +69,16 @@ def test_workbench_capability_inventory_and_unavailable_commands(mode, monkeypat
             reply = replies.pop()
             assert isinstance(reply, CommandReply)
             assert (reply.request_id, reply.action_id, reply.project_id, reply.ui_generation) == (
-                command.request_id, action_id, "project.sample", 4,
+                command.request_id, action_id, "project", 4,
             )
-            assert (reply.status, reply.reason_code, reply.source) == (
-                "not_connected", "not_connected", "live" if mode == "normal" else "sample",
-            ), action_id
+            reason = "dependency_unavailable" if action_id == "plan.surface_defect" else "not_connected"
+            assert (reply.status, reply.reason_code, reply.source) == ("not_connected", reason, "live"), action_id
             assert reply.payload == {}
 
         send_to_service.assert_not_called()
-        if context.svc is not None:
-            assert context.file_writer.write_count == 0
+        assert context.file_writer.write_count == 0
     finally:
         context.display.set_sink(None)
-        if context.svc is not None:
-            context.throttle.stop()
-            context.svc.stop()
+        context.throttle.stop()
+        context.svc.stop()
         context.log_svc.close()
-
-
-def test_sample_trajectory_table_is_read_only_and_resets(monkeypatch):
-    from PySide6.QtWidgets import QAbstractItemView, QApplication, QLabel, QMainWindow
-
-    from interaction.gui.panels.workbench_panels import WorkbenchPanels
-    from interaction.gui.workbench_controller import WorkbenchController
-
-    app = QApplication.instance() or QApplication([])
-    window = QMainWindow()
-    panels = WorkbenchPanels(window)
-    context = build_preview_context()
-    controller = WorkbenchController(
-        window, context.interactor, Mock(plotter=None), mode="preview", tree=panels.project_tree,
-        properties=panels.properties, layers=panels.layers, path_points=panels.path_points,
-        tasks=panels.tasks, selection_label=QLabel(window), on_live_select=None,
-    )
-    context.display.set_sink(controller.handle_result)
-    table = panels.path_points.table
-    try:
-        controller.start()
-        assert table.editTriggers() == QAbstractItemView.EditTrigger.NoEditTriggers
-        expected = [("p.001", "block.1"), ("p.002", "block.1"), ("p.003", "block.2"), ("p.004", "block.2")]
-
-        def displayed_points():
-            return [(table.item(row, 0).text(), table.item(row, 2).text()) for row in range(table.rowCount())]
-
-        assert displayed_points() == expected
-
-        controller.load_preview("empty")
-        assert table.rowCount() == 0
-        controller.load_preview("sample")
-        assert displayed_points() == expected
-    finally:
-        context.display.set_sink(None)
-        context.log_svc.close()
-        window.close()
-        app.processEvents()

@@ -39,7 +39,7 @@ def test_worker_task_events_are_queued_and_stale_events_are_ignored(monkeypatch,
     from PySide6.QtCore import QSettings
     from core.contracts.ui_messages import TaskEvent
     from interaction.gui import main_window
-    from interaction.gui.preview_window_session import create_workbench_window
+    from interaction.gui.workbench_window import create_workbench_window
     from main import build_app_context
 
     app = QApplication.instance() or QApplication([])

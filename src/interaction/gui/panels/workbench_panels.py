@@ -1,10 +1,10 @@
 """Workbench panels that render plain records and emit user intents."""
 
+from ...path_points import iter_points
 from PySide6.QtCore import QEvent, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QCheckBox,
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
@@ -240,7 +240,7 @@ class PropertiesPanel(QWidget):
             "类型": {"mesh": "工件网格", "point": "点", "line": "线", "region": "区域"}.get(
                 entity["kind"], entity["kind"],
             ),
-            "来源": "样例数据" if entity["source"] == "sample" else "正常数据",
+            "来源": "正常数据",
             **entity.get("properties", {}),
         }
         if display_status := entity.get("display_status"):
@@ -286,12 +286,10 @@ class _OpacitySlider(QSlider):
 
 
 class LayerPanel(QWidget):
-    layer_visibility_changed = Signal(str, bool)
-    layer_opacity_changed = Signal(str, float)
     defect_opacity_changed = Signal(str, float)
     defect_annotation_activated = Signal(str)
-    opacity_started = Signal(str, str)
-    opacity_finished = Signal(str, str, bool)
+    opacity_started = Signal(str)
+    opacity_finished = Signal(str, bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -311,7 +309,6 @@ class LayerPanel(QWidget):
         self._empty = QLabel("当前无图层")
         self._rows_layout.addWidget(self._empty)
         self._rows_layout.addStretch()
-        self.rows = {}
         self._defect_opacity = {"point": 1.0, "contour": 1.0}
         self._defect_sliders = {}
         self._defect_values = {}
@@ -337,7 +334,7 @@ class LayerPanel(QWidget):
             control_layout.setContentsMargins(4, 0, 4, 0)
             heading = QLabel(f"{title}  {summary}".strip())
             control_layout.addWidget(heading)
-            slider = self._opacity_slider("defect", kind)
+            slider = self._opacity_slider(kind)
             slider.setObjectName(f"{kind}DefectOpacity")
             slider.setAccessibleName(f"{title}不透明度")
             slider.setToolTip("不透明度")
@@ -383,40 +380,11 @@ class LayerPanel(QWidget):
         if annotation_id:
             self.defect_annotation_activated.emit(annotation_id)
 
-    def set_layers(self, layers):
-        self._cancel_opacity(slider for _checkbox, slider in self.rows.values())
-        while self._rows_layout.count() > 2:
-            self._rows_layout.takeAt(1).widget().deleteLater()
-        self.rows.clear()
-        self._empty.setVisible(not layers)
-        for layer in layers:
-            layer_id = layer["layer_id"]
-            row = QWidget()
-            layout = QHBoxLayout(row)
-            layout.setContentsMargins(0, 0, 0, 0)
-            checkbox = QCheckBox(layer["name"])
-            checkbox.setChecked(layer["visible"])
-            opacity = self._opacity_slider("layer", layer_id)
-            opacity.setAccessibleName(f"{layer['name']}不透明度")
-            opacity.setToolTip("不透明度")
-            opacity.setRange(0, 100)
-            opacity.setValue(round(layer["opacity"] * 100))
-            layout.addWidget(checkbox)
-            layout.addWidget(opacity, 1)
-            self._rows_layout.insertWidget(self._rows_layout.count() - 1, row)
-            self.rows[layer_id] = (checkbox, opacity)
-            checkbox.toggled.connect(
-                lambda visible, key=layer_id: self.layer_visibility_changed.emit(key, visible)
-            )
-            opacity.valueChanged.connect(
-                lambda value, key=layer_id: self.layer_opacity_changed.emit(key, value / 100)
-            )
-
-    def _opacity_slider(self, section, key):
+    def _opacity_slider(self, key):
         slider = _OpacitySlider()
-        slider.gesture_started.connect(lambda: self.opacity_started.emit(section, key))
-        slider.gesture_finished.connect(lambda: self.opacity_finished.emit(section, key, False))
-        slider.gesture_cancelled.connect(lambda: self.opacity_finished.emit(section, key, True))
+        slider.gesture_started.connect(lambda: self.opacity_started.emit(key))
+        slider.gesture_finished.connect(lambda: self.opacity_finished.emit(key, False))
+        slider.gesture_cancelled.connect(lambda: self.opacity_finished.emit(key, True))
         return slider
 
     @staticmethod
@@ -424,25 +392,16 @@ class LayerPanel(QWidget):
         return any(slider.cancel_gesture() for slider in sliders)
 
     def cancel_opacity_gesture(self):
-        return (self._cancel_opacity(self._defect_sliders.values())
-                or self._cancel_opacity(slider for _checkbox, slider in self.rows.values()))
+        return self._cancel_opacity(self._defect_sliders.values())
 
-    def sync_opacity(self, section, key, opacity):
-        if section == "defect":
-            self._defect_opacity[key] = opacity
-            slider = self._defect_sliders.get(key)
-            if label := self._defect_values.get(key):
-                label.setText(f"{round(opacity * 100)}%")
-        else:
-            slider = self.rows.get(key, (None, None))[1]
+    def sync_opacity(self, key, opacity):
+        self._defect_opacity[key] = opacity
+        slider = self._defect_sliders.get(key)
+        if label := self._defect_values.get(key):
+            label.setText(f"{round(opacity * 100)}%")
         if slider is not None:
             with QSignalBlocker(slider):
                 slider.setValue(round(opacity * 100))
-
-    def sync_layer_visibility(self, layer_id, visible):
-        if row := self.rows.get(layer_id):
-            with QSignalBlocker(row[0]):
-                row[0].setChecked(visible)
 
     def set_empty_message(self, message):
         """Describe the current no-layer state without changing layer controls."""
@@ -461,27 +420,102 @@ def _readonly_table(headers):
 
 
 class PathPointPanel(QWidget):
+    PAGE_SIZE = 500
+
     def __init__(self, parent=None):
         super().__init__(parent)
         layout = QVBoxLayout(self)
         self._empty = QLabel("当前无路径点")
+        self._path_summary = QLabel()
+        self._path_summary.setTextFormat(Qt.TextFormat.PlainText)
+        self._path_summary.setWordWrap(True)
+        self._path_summary.hide()
         self.table = _readonly_table(["点 ID", "序号", "路径块", "X", "Y", "Z", "坐标系 / 单位", "段类型"])
         layout.addWidget(self._empty)
+        layout.addWidget(self._path_summary)
         layout.addWidget(self.table)
+        self._pager = QWidget(self)
+        pages = QHBoxLayout(self._pager)
+        pages.setContentsMargins(0, 0, 0, 0)
+        self._previous = QToolButton()
+        self._previous.setText("上一页")
+        self._next = QToolButton()
+        self._next.setText("下一页")
+        self._range = QLabel()
+        pages.addWidget(self._previous)
+        pages.addWidget(self._range)
+        pages.addWidget(self._next)
+        pages.addStretch()
+        layout.addWidget(self._pager)
+        self._previous.clicked.connect(lambda: self.show_page(self.page - 1))
+        self._next.clicked.connect(lambda: self.show_page(self.page + 1))
+        self.path = None
+        self.page = 0
+        self._pager.hide()
         self.set_points([])
+
+    @classmethod
+    def prepare_page(cls, result, page=0):
+        if result is None:
+            return []
+        start = page * cls.PAGE_SIZE
+        stop = min(start + cls.PAGE_SIZE, result.path.point_count)
+        return [
+            {"point_id": f"P{index}", "index": index, "block_id": number,
+             "xyz": tuple(float(value) for value in point), "frame": "workpiece",
+             "unit": "mm", "segment_type": kind}
+            for index, number, point, kind in iter_points(result.path, start, stop)
+        ]
+
+    def bind_path(self, result, records, page=0):
+        with QSignalBlocker(self.table):
+            self.set_points(records)
+        self.path, self.page = result, page
+        total = result.path.point_count if result is not None else 0
+        self._path_summary.setVisible(result is not None)
+        if result is not None:
+            path, params = result.path, result.params
+            scale = " · 未确认工件单位，按场景毫米计算" if result.scale_mm is None else ""
+            clipped = f" · 内缩引起的分裂或消失 {path.clipped_components} 处" if path.clipped_components else ""
+            allowance = f" · 畸变退让 {path.boundary_allowance_mm:.4g} mm" if path.boundary_allowance_mm else ""
+            self._path_summary.setText(
+                f"轮廓 {result.annotation_id} · {path.rows} 行 · {len(path.blocks)} 块 · {total} 点"
+                f" · 总长 {path.length_mm:.4g} mm"
+                f" · 最大实际点距 {path.max_step_mm:.4g} mm\n"
+                f"方向 {params.angle_deg:g}° · 行距 {params.row_mm:g} mm · 点距上限 {params.step_mm:g} mm"
+                f" · 边界余量 {params.margin_mm:g} mm{allowance}{clipped}{scale}"
+            )
+        self._pager.setVisible(total > 0)
+        self._range.setText(f"{page * self.PAGE_SIZE + 1}–{page * self.PAGE_SIZE + len(records)} / {total}")
+        self._previous.setEnabled(page > 0)
+        self._next.setEnabled((page + 1) * self.PAGE_SIZE < total)
+
+    def show_page(self, page):
+        if self.path is not None and 0 <= page * self.PAGE_SIZE < self.path.path.point_count:
+            self.bind_path(self.path, self.prepare_page(self.path, page), page)
 
     def set_points(self, points):
         self._empty.setVisible(not points)
         self.table.setVisible(bool(points))
-        self.table.setRowCount(len(points))
-        for row, point in enumerate(points):
-            xyz = point.get("xyz") or ("未提供",) * 3
-            values = (
-                point["point_id"], point["index"], point["block_id"], *xyz,
-                f"{point['frame']} / {point['unit']}", point["segment_type"],
-            )
-            for column, value in enumerate(values):
-                self.table.setItem(row, column, QTableWidgetItem(str(value)))
+        header = self.table.horizontalHeader()
+        updates = self.table.updatesEnabled()
+        self.table.setUpdatesEnabled(False)
+        # Recompute column widths once per page rather than for every incoming cell.
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        try:
+            self.table.setRowCount(len(points))
+            for row, point in enumerate(points):
+                xyz = point.get("xyz") or ("未提供",) * 3
+                coordinates = tuple(f"{value:.9g}" if isinstance(value, float) else value for value in xyz)
+                values = (
+                    point["point_id"], point["index"], point["block_id"], *coordinates,
+                    f"{point['frame']} / {point['unit']}", point["segment_type"],
+                )
+                for column, value in enumerate(values):
+                    self.table.setItem(row, column, QTableWidgetItem(str(value)))
+        finally:
+            header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+            self.table.setUpdatesEnabled(updates)
 
 
 class TaskPanel(QWidget):
@@ -552,7 +586,7 @@ class TaskPanel(QWidget):
                      "succeeded": "成功", "failed": "失败", "cancelled": "已取消",
                      "stale": "已过期"}.get(status, status),
                     progress_text,
-                    "样例数据" if task["source"] == "sample" else "正常数据",
+                    "正常数据",
                     task["message"] or task.get("block") or "",
                 )
                 for column, value in enumerate(values):
