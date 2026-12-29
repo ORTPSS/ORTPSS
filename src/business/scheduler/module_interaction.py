@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 import threading
 from typing import Any, Callable
 
@@ -78,6 +79,20 @@ class ModuleInteraction:
             handler = self._handlers.get(kind)
         if handler is not None:
             return bool(handler(signal))
+        # UI gateway commands must always receive a deterministic business reply.
+        # Keep the historic low-level service signal path for internal callers.
+        request = signal.get("request")
+        if isinstance(request, dict):
+            from business.modules.ui_shell import reply_to
+            try:
+                reply = reply_to(
+                    signal, status="rejected", source="live",
+                    reason_code="unknown_ui_command", message="未知的工作台命令。",
+                )
+            except (TypeError, ValueError):
+                return False
+            self.on_result(reply)
+            return False
         # 未由模块处理 -> 转发到服务调度器
         params = {k: v for k, v in signal.items() if k not in ("task_id", "kind")}
         return self.forward(task_id, kind, **params)
@@ -97,7 +112,7 @@ class ModuleInteraction:
         return ss.send_signal(task_id, kind, **params)
 
     def push_config(self, config: dict) -> bool:
-        """配置下发 -> 服务调度器。"""
+        """将配置快照下发到服务调度器。"""
         with self._lock:
             ss = self._service_scheduler
         if ss is None:

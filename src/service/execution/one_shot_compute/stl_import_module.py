@@ -23,17 +23,27 @@
 from __future__ import annotations
 
 import os
-import re
+import hashlib
+import io
+import tempfile
 import threading
+from pathlib import Path
 from collections.abc import Callable
+from concurrent.futures import Future
+from time import perf_counter
 from typing import Any
+
+from core.contracts.model_messages import ModelDisplayNotice, ModelUpdated
+from core.contracts.workpiece_geometry import initialize_geometry
 
 
 def block_name_for(path: str) -> str:
-    """由模型文件路径推导动态内存块名（每个导入文件一个独立块）。"""
-    stem = os.path.splitext(os.path.basename(path))[0]
-    sanitized = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", "_", stem) or "model"
-    return f"stl_{sanitized}"
+    """Derive a stable, collision-resistant block name from the full path."""
+    canonical = os.path.normcase(str(Path(path).expanduser().resolve(strict=False)))
+    stem = Path(canonical).stem
+    safe_stem = "".join(char if char.isalnum() or char in "-_" else "_" for char in stem).strip("_") or "model"
+    digest = hashlib.sha256(canonical.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
+    return f"stl_{safe_stem[:48]}_{digest}"
 
 
 class StlImportModule:
@@ -86,7 +96,19 @@ class StlImportModule:
         block_name: str = "stl_models",
         on_progress: Callable[[str, float], None] | None = None,
         on_error: Callable[[str, BaseException], None] | None = None,
-    ) -> None:
+        begin_commit: Callable[[], None] | None = None,
+        *,
+        check_cancelled: Callable[[], None] | None = None,
+        content_history: Any | None = None,
+        pose_operation_id: str | None = None,
+        allow_loss: bool = False,
+        expected_frame: str | None = None,
+        expected_version: int | None = None,
+        on_pose_commit: Callable[[dict], None] | None = None,
+        expected_source_sha256: str | None = None,
+        display_session: str | None = None,
+        on_prepare_publication: Callable[[Any], None] | None = None,
+    ) -> Future | None:
         """导入 STL：在一次性计算中异步解析、直写、显示回传。
 
         - 调用前块已由服务管理器经外部动态内存管理器分配就位；
@@ -109,15 +131,27 @@ class StlImportModule:
         if computation is None:
             self._fail(task_id, RuntimeError("computation module not set"), on_error)
             return
-        computation.run_oneshot(
+        future = computation.run_oneshot(
             requester,
             task_id,
             self._import_job,
             requester,
             path,
             block_name,
+            begin_commit,
+            check_cancelled,
+            content_history,
+            pose_operation_id,
+            allow_loss,
+            expected_frame,
+            expected_version,
+            on_pose_commit,
+            expected_source_sha256,
+            display_session,
+            on_prepare_publication,
             on_progress=on_progress,
             on_error=on_error,
+            inject_progress=True,
         )
         if self._log_service is not None:
             self._log_service(
@@ -129,13 +163,26 @@ class StlImportModule:
                     "ok": True,
                 }
             )
+        return future
 
     # ------------------------------------------------------------------
     # 内部：导入任务（一次性计算，在线程处理器上执行）
     # ------------------------------------------------------------------
 
     def _import_job(
-        self, requester: str, path: str, block_name: str
+        self, requester: str, path: str, block_name: str,
+        begin_commit: Callable[[], None] | None = None,
+        check_cancelled: Callable[[], None] | None = None,
+        content_history: Any | None = None,
+        pose_operation_id: str | None = None,
+        allow_loss: bool = False,
+        expected_frame: str | None = None,
+        expected_version: int | None = None,
+        on_pose_commit: Callable[[dict], None] | None = None,
+        expected_source_sha256: str | None = None,
+        display_session: str | None = None,
+        on_prepare_publication: Callable[[Any], None] | None = None,
+        *, report_progress: Callable[[float], None] | None = None,
     ) -> Any:
         """在服务层线程中：trimesh 解析 + PCA 计算 -> 直写动态内存 -> 异步读回显示。
 
@@ -148,18 +195,101 @@ class StlImportModule:
           读取任务，不阻塞本作业），读回后回传成果调度器
           -> 输出交互器 -> 3D 视口。
         """
+        from uuid import uuid4
+
         import trimesh
 
+        from .binary_stl import load_large_binary_stl
         from .pca_lib import compute_pca
 
-        mesh = trimesh.load(path)  # trimesh.Trimesh（顶点 + 面片）
+        binary_read_weight = 0.25
+        parse_end = 0.98
+        pca_end = 0.99
+        last_progress = 0.0
+
+        def advance(
+            progress: float, *, minimum_step: float = 0.01, milestone: bool = False,
+        ) -> None:
+            nonlocal last_progress
+            if check_cancelled is not None:
+                check_cancelled()
+            progress = max(last_progress, min(0.99, float(progress)))
+            if progress <= last_progress or (not milestone and progress - last_progress < minimum_step):
+                return
+            last_progress = progress
+            if report_progress is not None:
+                report_progress(progress)
+
+        with self._lock:
+            manager = self._dyn_mgr
+        target = manager.get_block(block_name)
+        if target is None:
+            raise KeyError(f"dynamic memory block not found: {block_name!r}")
+        input_version = target.version
+        start = perf_counter()
+        input_sha256 = None
+        chunked_binary = False
+        source_path = Path(path)
+        initial_stat = source_path.stat()
+        mesh = None
+        if source_path.suffix.lower() == ".stl":
+            small_stl_limit = 64 * 1024 * 1024
+            if initial_stat.st_size <= small_stl_limit:
+                with source_path.open("rb") as stream:
+                    data = stream.read(small_stl_limit + 1)
+                if len(data) <= small_stl_limit:
+                    input_sha256 = hashlib.sha256(data).hexdigest()
+                    mesh = trimesh.load(io.BytesIO(data), file_type="stl")
+                del data
+            if mesh is None:
+                stream_digest = hashlib.sha256()
+                mesh = load_large_binary_stl(
+                    source_path, digest=stream_digest,
+                    on_progress=lambda fraction: advance(binary_read_weight * fraction, milestone=fraction == 1.0),
+                )
+                chunked_binary = mesh is not None
+                if chunked_binary:
+                    input_sha256 = stream_digest.hexdigest()
+        if mesh is None:
+            if source_path.suffix.lower() == ".stl":
+                snapshot_digest = hashlib.sha256()
+                total_size = source_path.stat().st_size
+                copied = 0
+                with source_path.open("rb") as source, tempfile.TemporaryFile("w+b") as snapshot:
+                    while True:
+                        if check_cancelled is not None:
+                            check_cancelled()
+                        chunk = source.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        snapshot.write(chunk)
+                        snapshot_digest.update(chunk)
+                        copied += len(chunk)
+                        if total_size:
+                            advance(binary_read_weight * min(1.0, copied / total_size))
+                    snapshot.seek(0)
+                    mesh = trimesh.load(snapshot, file_type="stl")
+                input_sha256 = snapshot_digest.hexdigest()
+            else:
+                mesh = trimesh.load(path)
         if isinstance(mesh, trimesh.Scene):
             # 多几何体场景：合并为单个网格后存储
             geoms = list(mesh.geometry.values())
             mesh = (
                 trimesh.util.concatenate(geoms) if len(geoms) > 1 else geoms[0]
             )
-        pca = compute_pca(mesh)  # 共享 PCA 计算（pca_lib，库函数实现）
+        advance(parse_end, milestone=True)
+        if expected_source_sha256 is not None and expected_source_sha256 != input_sha256:
+            raise ValueError("STL 源文件在确认后已变化，当前模型已保留，请重新选择文件")
+        parsed = perf_counter()
+        pca = compute_pca(
+            mesh,
+            on_progress=lambda fraction: advance(
+                parse_end + (pca_end - parse_end) * fraction, minimum_step=0.002,
+            ),
+        )
+        advance(pca_end, milestone=True)
+        pca_done = perf_counter()
         # 处理结果落地：写入前校验许可（第二道闸门），经线程处理器直写
         with self._lock:
             tp, dyn_mgr, display = self._tp, self._dyn_mgr, self._display
@@ -168,14 +298,52 @@ class StlImportModule:
         block = dyn_mgr.get_block(block_name)
         if block is None:
             raise KeyError(f"dynamic memory block not found: {block_name!r}")
-        mesh.metadata["source"] = os.path.basename(path)  # 模型身份（视口拾取 <-> 面板联动）
+        if begin_commit is not None:
+            begin_commit()
+        source = os.path.basename(path)
+        mesh.metadata["source"] = source  # 展示名；身份由 block 提供
         mesh.metadata["block"] = block_name  # 所属块（联动 pca 请求定位）
-        block.set("source", os.path.basename(path))  # 源文件名（资源监控面板显示）
-        block.set("pca", pca)  # 主轴 / 方差 / 质心（面板 PCA 列 + 位姿计算基础）
-        block.set("mesh", mesh)
-        # 显示取数：经显示模块异步从内存读回（独立读取任务，不阻塞本作业）
+        mesh.metadata["source_path"] = str(source_path.resolve())
+        mesh.metadata["source_file_stamp"] = (initial_stat.st_size, initial_stat.st_mtime_ns)
+        if input_sha256 is not None:
+            mesh.metadata["source_sha256"] = input_sha256
+        if block is not target:
+            raise RuntimeError("模型内存块已被替换")
+        workpiece_frame_id = str(uuid4())
+        initialize_geometry(mesh, workpiece_frame_id)
+        model_data = {"source": source, "pca": pca, "mesh": mesh,
+                      "workpiece_frame_id": workpiece_frame_id}
+        notice = None
+        if content_history is not None and pose_operation_id:
+            receipt = content_history.commit_import(
+                pose_operation_id, block, input_version, model_data,
+                allow_loss=allow_loss, expected_frame=expected_frame,
+                expected_version=expected_version, on_commit=on_pose_commit,
+                session=display_session, on_prepare=on_prepare_publication,
+            )
+            version = receipt["version"]
+            if "display" in receipt:
+                notice = ModelDisplayNotice.from_data(receipt["display"])
+        else:
+            version = block.set_if_version(input_version, model_data)
+            if version is None:
+                raise RuntimeError("导入期间模型版本已变化，请重试")
+        if self._log_service is not None:
+            self._log_service({
+                "event": "stl_import_geometry", "block": block_name, "version": version,
+                "chunked_binary": chunked_binary, "vertices": len(mesh.vertices),
+                "faces": len(mesh.faces) if isinstance(mesh, trimesh.Trimesh) else None,
+                "source_sha256": input_sha256,
+                "history_mode": "automatic" if notice is not None else "fixed" if pose_operation_id else "ordinary",
+                "parse_end_ns": round(parsed * 1_000_000_000),
+                "pca_end_ns": round(pca_done * 1_000_000_000),
+                "parse_ms": round((parsed - start) * 1000, 1),
+                "pca_ms": round((pca_done - parsed) * 1000, 1),
+            })
+        result = notice or ModelUpdated(block_name, source, version, mesh,
+                                        workpiece_frame_id=workpiece_frame_id, source_path=mesh.metadata["source_path"])
         if display is not None:
-            display.display_async(requester, block_name, "mesh")
+            display.dispatch_result(result)
         return mesh
 
     def _fail(
