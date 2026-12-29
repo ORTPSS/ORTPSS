@@ -37,24 +37,97 @@ class WorkbenchModelDisplay:
         self._withdrawn: dict[str, tuple[int, int]] = {}
         self._terminal: dict[str, dict] = {}
         self._negotiation_sent = False
+        self._negotiation_request: str | None = None
         self._closed = False
+        self._fallback_pending = False
+        self._legacy_only = False
+        self._fallback_query: str | None = None
+        self._disconnect_request: str | None = None
+        self._fallback_timer = QTimer(window)
+        self._fallback_timer.setSingleShot(True)
+        self._fallback_timer.setInterval(5000)
+        self._fallback_timer.timeout.connect(self._fallback_failed)
         self._timer = QTimer(window)
         self._timer.setInterval(150)
         self._timer.timeout.connect(self._tick)
         self._retry = QPushButton("重试模型显示", window)
-        self._retry.clicked.connect(lambda _checked: self.retry())
+        self._retry.clicked.connect(self._retry_clicked)
         window.statusBar().addPermanentWidget(self._retry)
         self._retry.hide()
 
     def start(self):
-        if (not self._negotiation_sent and self._controller.state.mode == "normal"
+        if (not self._closed and not self._negotiation_sent
                 and self._controller._model_history_enabled and self._viewport.plotter is not None):
             self._negotiation_sent = True
             self._viewport.set_model_frame_callback(self.frame_finished)
-            self._send("negotiate", protocol=MODEL_DISPLAY_PROTOCOL)
+            if not self._controller.send_model_display(
+                {"session": self._session, "operation": "negotiate", "protocol": MODEL_DISPLAY_PROTOCOL},
+                on_request=self._remember_negotiation,
+            ):
+                self._negotiation_sent = False
+                self._negotiation_request = None
 
-    def _send(self, action, **data):
-        return self._controller.send_model_display({"session": self._session, "operation": action, **data})
+    def _remember_negotiation(self, request_id: str) -> None:
+        self._negotiation_request = request_id
+
+    def _send(self, action, *, on_request=None, **data):
+        payload = {"session": self._session, "operation": action, **data}
+        if on_request is None:
+            return self._controller.send_model_display(payload)
+        return self._controller.send_model_display(payload, on_request=on_request)
+
+    def fallback_in_progress(self):
+        return self._fallback_timer.isActive()
+
+    def _fallback_failed(self):
+        self._fallback_query = self._disconnect_request = None
+        self._fallback_timer.stop()
+        self._window.statusBar().showMessage("模型显示回退未确认，可重试回退。", 5000)
+        self._retry.setEnabled(True)
+        self._retry.show()
+
+    def _send_disconnect(self):
+        self._fallback_timer.start()
+        self._retry.setEnabled(False)
+        sent = self._send("disconnect", on_request=self._remember_disconnect)
+        if not sent and self._fallback_timer.isActive():
+            self._fallback_failed()
+        return sent
+
+    def _remember_disconnect(self, request_id):
+        self._disconnect_request = request_id
+
+    def _remember_fallback_query(self, request_id):
+        self._fallback_query = request_id
+
+    def _retry_fallback(self):
+        if self._fallback_timer.isActive():
+            return
+        if self._controller.has_pending_model_imports():
+            self._window.statusBar().showMessage("工件正在导入，完成后可重试显示回退。", 5000)
+            return
+        self._fallback_timer.start()
+        self._retry.setEnabled(False)
+        if (not self._send("query", on_request=self._remember_fallback_query)
+                and self._fallback_timer.isActive()):
+            self._fallback_failed()
+
+    def _disconnect_if_drained(self):
+        if (self._fallback_pending and self._fallback_timer.isActive()
+                and self._fallback_query is None and self._disconnect_request is None
+                and all(item.notice.state == "displayed" for item in self._models.values())):
+            self._send_disconnect()
+
+    def _finish_disconnect(self):
+        self._fallback_pending = False
+        self._legacy_only = True
+        self._fallback_timer.stop()
+        self._models.clear()
+        self._terminal.clear()
+        self._retry.hide()
+        self._retry.setEnabled(True)
+        self._retry.setText("重试模型显示")
+        self._window.statusBar().showMessage("模型显示协议不匹配，已回退到普通显示。", 5000)
 
     @staticmethod
     def _key(identity):
@@ -67,13 +140,59 @@ class WorkbenchModelDisplay:
     def handle_reply(self, reply):
         if not isinstance(reply, CommandReply) or reply.action_id != MODEL_DISPLAY_CONTROL:
             return False
-        if self._closed or reply.status != "succeeded" or reply.source != "live":
+        if self._closed or reply.source != "live":
             return True
         payload = reply.payload
         action = payload.get("operation")
-        if action == "negotiate" and payload.get("protocol") == MODEL_DISPLAY_PROTOCOL:
+        if reply.request_id == self._disconnect_request:
+            self._disconnect_request = None
+            if reply.status == "succeeded" and action == "disconnect":
+                self._finish_disconnect()
+            else:
+                self._fallback_failed()
+            return True
+        if reply.request_id == self._fallback_query:
+            if reply.status == "succeeded" and action == "query":
+                for data in payload.get("notices", ()):
+                    notice = ModelDisplayNotice.from_data(data)
+                    self.accept(notice)
+                    if notice.state == "paused" and self._visible(notice.identity.block):
+                        self.retry(block=notice.identity.block)
+                self._fallback_query = None
+                self._disconnect_if_drained()
+            else:
+                self._fallback_failed()
+            return True
+        if reply.status != "succeeded":
+            return True
+        if reply.request_id == self._negotiation_request:
+            self._negotiation_request = None
+            protocol = payload.get("protocol")
+            if action != "negotiate" or type(protocol) is not int or protocol != MODEL_DISPLAY_PROTOCOL:
+                self._fallback_pending = True
+                self._retry.setText("重试显示回退")
+                disconnect_sent = False
+                if self._controller.has_pending_model_imports() or any(
+                    item.notice.state != "displayed" for item in self._models.values()
+                ):
+                    self._fallback_failed()
+                else:
+                    disconnect_sent = self._send_disconnect()
+                message = ("模型显示协议不匹配，已请求回退到普通显示。" if disconnect_sent
+                           else "模型显示协议不匹配，无法提交普通显示回退。")
+                if self._fallback_pending:
+                    self._window.statusBar().showMessage(message, 5000)
+                if logger := getattr(self._window, "_log_service", None):
+                    logger.warning("model_display_negotiation_mismatch", request_id=reply.request_id,
+                                   operation=action, protocol=protocol, expected_protocol=MODEL_DISPLAY_PROTOCOL,
+                                   disconnect_sent=disconnect_sent)
+                return True
             self._timer.start()
             self._send("query")
+        elif not self._timer.isActive() and not (
+            self._fallback_pending and action in ("retry", "complete", "stop")
+        ):
+            return True
         elif action in {"query", "retry"}:
             for data in payload.get("notices", ()):
                 self.accept(ModelDisplayNotice.from_data(data))
@@ -93,7 +212,7 @@ class WorkbenchModelDisplay:
     def accept(self, notice):
         identity = notice.identity
         block = identity.block
-        if (self._closed or identity.session != self._session
+        if (self._closed or self._legacy_only or identity.session != self._session
                 or self._key(identity) <= self._withdrawn.get(block, (-1, -1))):
             return
         current = self._models.get(block)
@@ -154,7 +273,7 @@ class WorkbenchModelDisplay:
                 self._controller._properties.set_entity(entity)
         if notice.state == "paused" and notice.reason:
             self._window.statusBar().showMessage(notice.reason, 5000)
-        self._retry.setVisible(any(p.notice.state == "paused" for p in self._models.values()))
+        self._retry.setVisible(self._fallback_pending or any(p.notice.state == "paused" for p in self._models.values()))
 
     def _visible(self, block):
         entity = self._controller.state.entities.get(f"live:{block}", {})
@@ -242,6 +361,7 @@ class WorkbenchModelDisplay:
             elif succeeded:
                 self._report_terminal(current.notice, "complete", frame_number=frame_number)
                 current.notice = replace(current.notice, state="displayed")
+                self._disconnect_if_drained()
                 self._viewport.finish_model_presentation(identity, reservation)
                 self._report_status(current)
                 models = self._controller._undo_session.models
@@ -278,6 +398,12 @@ class WorkbenchModelDisplay:
             self._controller.send_model_display({"session": self._session, **report})
         for current in tuple(self._models.values()):
             self._advance(current, now)
+
+    def _retry_clicked(self):
+        if self._fallback_pending:
+            self._retry_fallback()
+        else:
+            self.retry()
 
     def retry(self, *, block=None):
         if block is None:
@@ -325,7 +451,8 @@ class WorkbenchModelDisplay:
             return
         self._closed = True
         self._timer.stop()
+        self._fallback_timer.stop()
         self.window_hidden()
         self._models.clear()
-        if self._negotiation_sent:
+        if self._negotiation_sent and not self._legacy_only:
             self._send("disconnect")

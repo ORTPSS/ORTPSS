@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QApplication
 
 from core.contracts.ui_messages import POSE_PLAYBACK_ACTION, POSE_RECEIPT_ACK, CommandReply
 from interaction.gui import main_window
-from interaction.gui.preview_window_session import create_workbench_window
+from interaction.gui.workbench_window import create_workbench_window
 from main import build_app_context
 from service.task_registry import TaskSpec
 

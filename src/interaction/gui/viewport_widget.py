@@ -89,6 +89,8 @@ class ViewportWidget(QWidget):
         self._frame_number = 0
         self._withdraw_cover: QLabel | None = None
         self._withdraw_after_frame = 0
+        self._path_cover: QLabel | None = None
+        self._path_frame_watch = None
         self._overlays: dict[str, Any] = {}
         self._result_actor: Any | None = None   # 最近一次添加的模型 actor（尺度兜底）
         self._current_source: str | None = None  # 最近一次添加的模型身份（source 文件名）
@@ -122,7 +124,6 @@ class ViewportWidget(QWidget):
         # Target-machine latency acceptance is required before enabling by default.
         self._release_picking = os.environ.get("ORTPSS_RELEASE_PROP_PICKING") == "1"
         self._last_pca_drawn: dict | None = None  # 最近一次绘制的 pca（内容未变不重建，防闪烁）
-        self._origin_marker: Any | None = None
         self._pick_callback: Callable[[str, str | None], None] | None = None  # 拾取回调（source, block）
         self.thickness_pick = None
 
@@ -302,11 +303,16 @@ class ViewportWidget(QWidget):
     def resizeEvent(self, event: Any) -> None:
         self.cancel_click_selection()
         super().resizeEvent(event)
+        if self._closing:
+            return
         if self._withdraw_cover is not None:
             self._withdraw_cover.setGeometry(self.rect())
+        if self._path_cover is not None:
+            self._path_cover.setGeometry(self.rect())
         axes, pca = self._corner_viewports()
-        if self._origin_marker is not None and self._interactor is not None:
-            self._interactor.renderer.axes_widget.SetViewport(*axes)
+        renderer = getattr(self._interactor, "renderer", None)
+        if (axes_widget := getattr(renderer, "axes_widget", None)) is not None:
+            axes_widget.SetViewport(*axes)
         if self._pca_renderer is not None:
             self._pca_renderer.SetViewport(*pca)
 
@@ -343,11 +349,11 @@ class ViewportWidget(QWidget):
         """保持左下角的屏幕空间 XYZ 方向标记常显。"""
         with self._lock:
             plotter = self._interactor
-        if plotter is None or self._origin_marker is not None:
+        if plotter is None:
             return
         try:
             axes, _ = self._corner_viewports()
-            self._origin_marker = plotter.add_axes(
+            plotter.add_axes(
                 interactive=False,
                 viewport=axes,
                 xlabel="X", ylabel="Y", zlabel="Z",
@@ -418,18 +424,23 @@ class ViewportWidget(QWidget):
         owner = threading.get_ident()
         started = ended = start_ns = end_ns = 0
         failed = False
+        watch = self._path_frame_watch
+        path_members = None
 
         def start(_object, _event):
-            nonlocal started, start_ns, members
+            nonlocal started, start_ns, members, path_members
             started += 1
             start_ns = perf_counter_ns()
             members = self._model_frame_members()
+            if watch is not None and self._path_frame_watch is watch:
+                path_members = (self.path_model_actor(watch[1]), self.path_frame_actors())
 
         def end(_object, _event):
-            nonlocal ended, end_ns
+            nonlocal ended, end_ns, failed
             if started == 1:
                 ended += 1
                 end_ns = perf_counter_ns()
+                failed |= bool(window.GetAbortRender())
 
         def error(_object, _event):
             nonlocal failed
@@ -454,8 +465,105 @@ class ViewportWidget(QWidget):
         if self._log_service is not None and members:
             self._log_service.info("model_display_frame", frame_number=frame_number, start_ns=start_ns,
                                    end_ns=end_ns, reservation_ids=[number for _, number in members], success=succeeded)
-        if self._frame_callback is not None:
-            self._frame_callback(frame_number, members, succeeded)
+        try:
+            if self._frame_callback is not None:
+                self._frame_callback(frame_number, members, succeeded)
+        finally:
+            if watch is not None and self._path_frame_watch is watch:
+                self._path_frame_watch = None
+                watch[2](watch[0], frame_number, path_members, succeeded)
+
+    def watch_path_frame(self, key, block, callback):
+        self._path_frame_watch = (key, block, callback)
+        self.render()
+        return self._frame_number
+
+    def unwatch_path_frame(self):
+        self._path_frame_watch = None
+
+    def _prop_is_visible(self, actor):
+        renderer = getattr(self._interactor, "renderer", None)
+        return bool(actor is not None and renderer is not None and actor.GetVisibility()
+                    and renderer.HasViewProp(actor))
+
+    def path_model_actor(self, block):
+        if block is None:
+            return None
+        actor = self.model_presentation_actor(block, self.model_presentation_identity(block))
+        return actor if self._prop_is_visible(actor) else None
+
+    def path_frame_actors(self):
+        renderer = getattr(self._interactor, "renderer", None)
+        return {name: actor for name, actor in renderer.actors.items()
+                if name.startswith("surface_path:") and self._prop_is_visible(actor)} if renderer is not None else {}
+
+    def registered_path_actors(self, names):
+        return {name: self._overlays[name] for name in names if name in self._overlays}
+
+    def set_path_cover(self, message):
+        if message is None:
+            cover, self._path_cover = self._path_cover, None
+            if cover is not None:
+                cover.hide()
+                cover.deleteLater()
+            return
+        if self._path_cover is None:
+            self._path_cover = QLabel(self)
+            self._path_cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._path_cover.setStyleSheet("background: palette(window); color: palette(window-text);")
+        self._path_cover.setText(message)
+        self._path_cover.setGeometry(self.rect())
+        self._path_cover.raise_()
+        self._path_cover.show()
+
+    def add_path_overlay(self, name, mesh, **style):
+        try:
+            actor = self.add_overlay(name, mesh, **style)
+            if actor is None:
+                raise RuntimeError("三维视口尚未就绪。")
+            actor.PickableOff()
+            from vtkmodules.vtkRenderingOpenGL2 import vtkOpenGLPolyDataMapper
+            mapper = vtkOpenGLPolyDataMapper()
+            mapper.SetInputData(mesh)
+            mapper.ScalarVisibilityOff()
+            mapper.SetRelativeCoincidentTopologyLineOffsetParameters(0, -4)
+            actor.SetMapper(mapper)
+            mapper.MapDataArrayToVertexAttribute("pathNormalMC", "surface_path_normal", 0, -1)
+            shader = actor.GetShaderProperty()
+            shader.AddVertexShaderReplacement(
+                "//VTK::PositionVC::Dec", True,
+                "//VTK::PositionVC::Dec\nin vec3 pathNormalMC;\n",
+                False,
+            )
+            shader.AddVertexShaderReplacement(
+                "//VTK::PositionVC::Impl", True,
+                "//VTK::PositionVC::Impl\n"
+                "// The projected basis cross product points toward the visible side.\n"
+                "mat4 rows = transpose(MCDCMatrix);\n"
+                "vec3 dx = rows[0].xyz * gl_Position.w - rows[3].xyz * gl_Position.x;\n"
+                "vec3 dy = rows[1].xyz * gl_Position.w - rows[3].xyz * gl_Position.y;\n"
+                "if (dot(cross(dx, dy), pathNormalMC) <= 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n",
+                False,
+            )
+        except Exception:
+            self.remove_path_overlay(name)
+            raise
+
+    def remove_path_overlay(self, name):
+        actor = self._overlays.pop(name, None)
+        if actor is not None:
+            actor.VisibilityOff()
+        if self._interactor is not None:
+            # A failure after native registration may precede insertion in _overlays.
+            native = self._interactor.renderer.actors.get(name)
+            if native is not None:
+                native.VisibilityOff()
+            self._interactor.remove_actor(name, render=False)
+
+    def set_path_actors_visible(self, names, visible):
+        for name in names:
+            if actor := self._overlays.get(name):
+                actor.SetVisibility(visible)
 
     def _dismiss_withdraw_cover(self) -> None:
         cover, self._withdraw_cover = self._withdraw_cover, None
@@ -1392,7 +1500,7 @@ class ViewportWidget(QWidget):
                 except Exception as exc:  # noqa: BLE001 — diagnostics should not block rendering
                     self._log_service.warning("render_backend_unavailable", error=str(exc))
         members = self._model_frame_members()
-        if members or self._withdraw_cover is not None:
+        if members or self._withdraw_cover is not None or self._path_frame_watch is not None:
             self._render_model_frame(plotter, members)
             return
         try:

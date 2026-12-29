@@ -1,0 +1,201 @@
+{
+  "fixture_id": "phoxi-bule0_t2-scan-camera",
+  "method": "Native camera XYZ from held-out organized-cloud pixels.",
+  "max_position_error_mm": 2.0,
+  "expected_scene_status": "partial",
+  "points": [
+    {
+      "annotation_id": "rim_near_P0",
+      "status": "hit",
+      "pixel": [
+        838,
+        721
+      ],
+      "raw_uv_px": [
+        838,
+        721
+      ],
+      "xyz_mm": [
+        -171.05862426757812,
+        7.210522174835205,
+        1937.105712890625
+      ],
+      "measured_camera_xyz_mm": [
+        -171.05862426757812,
+        7.210522174835205,
+        1937.105712890625
+      ]
+    },
+    {
+      "annotation_id": "rim_near_P1",
+      "status": "hit",
+      "pixel": [
+        1038,
+        973
+      ],
+      "raw_uv_px": [
+        1038,
+        973
+      ],
+      "xyz_mm": [
+        -4.153436183929443,
+        224.00299072265625,
+        1991.5086669921875
+      ],
+      "measured_camera_xyz_mm": [
+        -4.153436183929443,
+        224.00299072265625,
+        1991.5086669921875
+      ]
+    },
+    {
+      "annotation_id": "rim_near_P2",
+      "status": "hit",
+      "pixel": [
+        1194,
+        881
+      ],
+      "raw_uv_px": [
+        1194,
+        881
+      ],
+      "xyz_mm": [
+        128.88351440429688,
+        143.79071044921875,
+        1976.8770751953125
+      ],
+      "measured_camera_xyz_mm": [
+        128.88351440429688,
+        143.79071044921875,
+        1976.8770751953125
+      ]
+    },
+    {
+      "annotation_id": "rim_near_P3",
+      "status": "hit",
+      "pixel": [
+        1026,
+        609
+      ],
+      "raw_uv_px": [
+        1026,
+        609
+      ],
+      "xyz_mm": [
+        -13.922880172729492,
+        -85.418212890625,
+        1919.1297607421875
+      ],
+      "measured_camera_xyz_mm": [
+        -13.922880172729492,
+        -85.418212890625,
+        1919.1297607421875
+      ]
+    },
+    {
+      "annotation_id": "floor_near_P0",
+      "status": "hit",
+      "pixel": [
+        918,
+        757
+      ],
+      "raw_uv_px": [
+        918,
+        757
+      ],
+      "xyz_mm": [
+        -108.86248779296875,
+        38.932334899902344,
+        2024.788818359375
+      ],
+      "measured_camera_xyz_mm": [
+        -108.86248779296875,
+        38.932334899902344,
+        2024.788818359375
+      ]
+    },
+    {
+      "annotation_id": "floor_near_P1",
+      "status": "hit",
+      "pixel": [
+        1030,
+        933
+      ],
+      "raw_uv_px": [
+        1030,
+        933
+      ],
+      "xyz_mm": [
+        -11.425230026245117,
+        196.37159729003906,
+        2063.945068359375
+      ],
+      "measured_camera_xyz_mm": [
+        -11.425230026245117,
+        196.37159729003906,
+        2063.945068359375
+      ]
+    },
+    {
+      "annotation_id": "floor_near_P2",
+      "status": "hit",
+      "pixel": [
+        1130,
+        841
+      ],
+      "raw_uv_px": [
+        1130,
+        841
+      ],
+      "xyz_mm": [
+        76.8277587890625,
+        113.40900421142578,
+        2046.2532958984375
+      ],
+      "measured_camera_xyz_mm": [
+        76.8277587890625,
+        113.40900421142578,
+        2046.2532958984375
+      ]
+    },
+    {
+      "annotation_id": "floor_near_P3",
+      "status": "hit",
+      "pixel": [
+        1022,
+        693
+      ],
+      "raw_uv_px": [
+        1022,
+        693
+      ],
+      "xyz_mm": [
+        -18.067394256591797,
+        -16.767807006835938,
+        2013.362060546875
+      ],
+      "measured_camera_xyz_mm": [
+        -18.067394256591797,
+        -16.767807006835938,
+        2013.362060546875
+      ]
+    },
+    {
+      "annotation_id": "outside_scan",
+      "status": "miss",
+      "pixel": [
+        100,
+        100
+      ],
+      "raw_uv_px": [
+        100,
+        100
+      ],
+      "xyz_mm": null
+    }
+  ],
+  "contours": [],
+  "coordinate_frame": "camera",
+  "source_table_scene": "bule0_t2/scan_scene.json",
+  "source_table_truth": "bule0_t2/scan_truth.json"
+}

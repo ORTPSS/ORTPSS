@@ -1,7 +1,7 @@
 """The task dock clears terminal rows without disturbing live work."""
 
 from PySide6.QtCore import QSettings
-from PySide6.QtWidgets import QApplication, QToolButton
+from PySide6.QtWidgets import QAbstractItemView, QApplication, QToolButton
 
 from core.contracts.ui_messages import TaskEvent
 from interaction.gui import main_window
@@ -50,6 +50,7 @@ def test_clear_finished_tasks_preserves_active_rows_and_other_panels(monkeypatch
         assert not clear.isEnabled()
         assert set(controller._active_block_tasks) == {"running", "queued", "cancelling"}
         assert controller._path_points.table.item(0, 0).text() == "P1"
+        assert controller._path_points.table.editTriggers() == QAbstractItemView.EditTrigger.NoEditTriggers
         assert controller._layers.defects.topLevelItem(0).child(0) is defect
         assert "保留原日志" in window._log_panel._view.toPlainText()
 

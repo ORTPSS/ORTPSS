@@ -72,6 +72,30 @@ class ProjectionSessionCoordinator:
     def target(self):
         return self.state.entities.get(self.state.selected_id, {}).get("projection_target")
 
+    def _result_matches_target(self, result, draft, result_signature, target):
+        return (target is not None and draft is not None and draft.frame_id == target[3]
+                and result is not None and result_signature is not None
+                and result_signature == draft.input_signature
+                and result.project_id == self.state.project_id
+                and result.ui_generation == self.state.generation
+                and (result.block, result.mesh_revision, result.workpiece_frame_id)
+                == (target[0], target[2], target[3]))
+
+    def planning_source(self):
+        target = self.target()
+        if target is None or self.dialog is None or not self.dialog.binding_valid or self.result is None:
+            return None
+        current = self._current_state(target[3])
+        if current.result is self.result and self._result_matches_target(
+                current.result, current.draft, current.result_signature, target):
+            try:
+                signature = scene_signature(current.draft.scene)
+            except (TypeError, ValueError):
+                return None
+            if current.result_signature == signature:
+                return target, current.draft.scene, self.result, current.result_signature
+        return None
+
     @staticmethod
     def _matches_target(intent, target):
         return target is not None and (intent.block, intent.mesh_revision, intent.frame_id) == (
@@ -187,8 +211,7 @@ class ProjectionSessionCoordinator:
 
     def _set_layer_state(self, message: str) -> None:
         self.layer_state = message
-        if not self.state.layers:
-            self._layers.set_empty_message(message)
+        self._layers.set_empty_message(message)
 
     def _present_status(self, message):
         if self.dialog is not None:
@@ -206,21 +229,21 @@ class ProjectionSessionCoordinator:
                                  f"已选择工件：{target[1]}。尚未载入缺陷场景。")
             if dialog is not None:
                 dialog.set_previous_draft_available(False)
+            self._changed()
             return
         current = self._current_state(target[3])
         draft, result = current.draft, current.result
         dialog.set_previous_draft_available(dialog.binding_valid and target[3] in self._previous_drafts)
-        if (dialog.binding_valid and draft is not None and draft.input_signature is not None
-                and current.result_signature == draft.input_signature and result is not None
-                and result.project_id == self.state.project_id and result.ui_generation == self.state.generation
-                and (result.block, result.mesh_revision, result.workpiece_frame_id) == (target[0], target[2], target[3])):
+        if (dialog.binding_valid and self._result_matches_target(result, draft, current.result_signature, target)):
             self.result = result
             self._render_projection(result, announce=announce)
+            self._changed()
             return
         self._viewport.clear_projection()
         dialog.set_projection_coordinates(None)
         self._populate_defect_layers(None, stale=not dialog.binding_valid)
         self._present_status((input_status or _RESTORED) if dialog.binding_valid else _STALE)
+        self._changed()
 
     def _restore_state(self, block, frame, snapshot) -> bool:
         entity = self.state.entities.get(f"live:{block}")
@@ -397,7 +420,7 @@ class ProjectionSessionCoordinator:
 
     def _show_projection(self, message: SurfaceProjectionUpdated) -> None:
         run = self._run
-        if (self.state.mode != "normal" or self.dialog is None or run is None
+        if (self.dialog is None or run is None
                 or message.request_id != run.request_id
                 or message.project_id != self.state.project_id or message.ui_generation != self.state.generation
                 or not self._matches_target(run.intent, self.target())):

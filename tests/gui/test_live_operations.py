@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 from core.contracts.ui_messages import CommandReply, ResourceSnapshot, TaskEvent
 from core.dynamic_memory.history import HistoryManager
 from interaction.gui.command_gateway import CommandGateway
-from main import build_app_context, build_preview_context
+from main import build_app_context
 from service.execution.one_shot_compute.stl_import_module import block_name_for
 
 
@@ -125,24 +125,6 @@ def test_queued_import_cancel_releases_its_unused_block(live, tmp_path):
         unblock.set()
         for worker in workers:
             worker.result(timeout=6)
-
-
-def test_preview_operations_remain_disconnected():
-    context = build_preview_context()
-    results = []
-    context.display.set_sink(results.append)
-    gateway = CommandGateway(context.interactor)
-    try:
-        for action, payload in [
-            ("task.cancel", {"task_id": "task.sample.failed"}),
-            ("resource.release", {"block": "sample"}),
-            ("model.pose.undo", {"block": "sample"}),
-            ("model.pose.redo", {"block": "sample"}),
-        ]:
-            assert not gateway.send(gateway.create(action, mode="preview", payload=payload))
-            assert (results[-1].status, results[-1].source) == ("not_connected", "sample")
-    finally:
-        context.log_svc.close()
 
 
 def test_log_filter_is_bounded_and_detach_blocks_queued_lines(monkeypatch):

@@ -1,12 +1,8 @@
-"""Preview layer controls affect the matching VTK actors through the controller."""
+"""Regression checks for projection overlays and native model selection."""
 import sys
 from types import SimpleNamespace
 
 import pytest
-
-from interaction.gui.panels.workbench_panels import WorkbenchPanels
-from interaction.gui.workbench_controller import WorkbenchController
-from service.preview_scene_reader import DEFAULT_PREVIEW_DATA_DIR, PreviewSceneReader
 
 
 @pytest.fixture
@@ -14,103 +10,6 @@ def app(monkeypatch):
     from PySide6.QtWidgets import QApplication
 
     return QApplication.instance() or QApplication([])
-
-
-class VtkViewportSeam:
-    """Create real VTK actors from real PyVista meshes without rendering frames."""
-    def __init__(self):
-        import vtk
-
-        self.vtk = vtk
-        self.plotter = self
-        self.actors = {}
-        self.selected = None
-
-    def add_mesh(self, mesh, *, name=None, source=None, **_kwargs):
-        mapper = self.vtk.vtkPolyDataMapper()
-        mapper.SetInputData(mesh)
-        actor = self.vtk.vtkActor()
-        actor.SetMapper(mapper)
-        self.actors[name or source] = actor
-        return actor
-
-    def remove_model(self, source):
-        self.actors.pop(f"ui_entity_{source}", None)
-
-    def remove_actor(self, actor, render=False):
-        for name, candidate in list(self.actors.items()):
-            if candidate is actor:
-                self.actors.pop(name)
-
-    def set_selected_model(self, source):
-        self.selected = source
-
-    def reset_camera(self):
-        pass
-
-    def render(self):
-        pass
-
-
-def test_controller_layer_controls_isolate_vtk_actors_and_hole_outline(app):
-    from PySide6.QtWidgets import QLabel, QMainWindow
-
-    window = QMainWindow()
-    panels = WorkbenchPanels(window)
-    viewport = VtkViewportSeam()
-    controller = WorkbenchController(
-        window, None, viewport, mode="preview", tree=panels.project_tree,
-        properties=panels.properties, layers=panels.layers, path_points=panels.path_points,
-        tasks=panels.tasks, selection_label=QLabel(window), on_live_select=None,
-    )
-    scene = PreviewSceneReader(DEFAULT_PREVIEW_DATA_DIR).read()
-    controller._show_scene(scene)
-
-    actors = viewport.actors
-    assert set(controller._viewport.actor_ids) == {entity["entity_id"] for entity in scene["entities"]}
-    hole = actors["ui_entity_repair.sample_hole_0"]
-    assert hole.GetVisibility()
-    controller.select("repair.sample")
-    assert viewport.selected == "repair.sample"
-
-    # Each checkbox only affects entities owned by that layer; base, coating,
-    # and path actors are checked separately to catch accidental broad toggles.
-    panels.layers.rows["layer.base"][0].setChecked(False)
-    assert not actors["ui_entity_workpiece.sample"].GetVisibility()
-    assert all(actors[f"ui_entity_{eid}"].GetVisibility() for eid in
-               ("defect.pore.001", "defect.pore.002", "defect.surface.001", "repair.sample"))
-    assert all(actors[f"ui_entity_{eid}"].GetVisibility() for eid in ("block.1", "block.2"))
-
-    panels.layers.rows["layer.coat"][0].setChecked(False)
-    assert all(not actors[f"ui_entity_{eid}"].GetVisibility() for eid in
-               ("defect.pore.001", "defect.pore.002", "defect.surface.001", "repair.sample"))
-    assert not hole.GetVisibility()
-    assert controller.state.selected_id == "repair.sample" and viewport.selected is None
-    assert not actors["ui_entity_workpiece.sample"].GetVisibility()
-    assert all(actors[f"ui_entity_{eid}"].GetVisibility() for eid in ("block.1", "block.2"))
-
-    panels.layers.rows["layer.path"][0].setChecked(False)
-    assert all(not actors[f"ui_entity_{eid}"].GetVisibility() for eid in ("block.1", "block.2"))
-
-    # Opacity goes to all coating actors and the auxiliary hole outline only.
-    panels.layers.rows["layer.coat"][1].setValue(35)
-    for eid in ("defect.pore.001", "defect.pore.002", "defect.surface.001", "repair.sample"):
-        assert actors[f"ui_entity_{eid}"].GetProperty().GetOpacity() == pytest.approx(0.35)
-    assert hole.GetProperty().GetOpacity() == pytest.approx(0.35)
-    assert actors["ui_entity_workpiece.sample"].GetProperty().GetOpacity() == pytest.approx(1.0)
-    assert actors["ui_entity_block.1"].GetProperty().GetOpacity() == pytest.approx(1.0)
-
-    panels.layers.rows["layer.base"][0].setChecked(True)
-    panels.layers.rows["layer.coat"][0].setChecked(True)
-    panels.layers.rows["layer.path"][0].setChecked(True)
-    assert all(actor.GetVisibility() for actor in actors.values())
-    assert viewport.selected == "repair.sample"
-    assert actors["ui_entity_repair.sample"].GetProperty().GetOpacity() == pytest.approx(0.35)
-
-    controller._viewport.clear()
-    assert viewport.actors == {}
-    window.close()
-    app.processEvents()
 
 
 def test_defect_group_opacity_is_independent_persistent_and_not_pickable_at_zero(app):

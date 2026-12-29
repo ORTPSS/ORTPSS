@@ -6,7 +6,6 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 CAPABILITIES_ACTION = "workbench.capabilities"
-PREVIEW_SCENE_ACTION = "preview.scene"
 RESOURCE_RELEASE_ACTION = "resource.release"
 TASK_CANCEL_ACTION = "task.cancel"
 DEFECT_IMPORT_ACTION = "import.defects"
@@ -41,8 +40,8 @@ class UiCommand:
             isinstance(entity_id, str) and entity_id for entity_id in self.entity_ids
         ):
             raise ValueError("entity_ids must contain string IDs")
-        if self.mode not in {"normal", "preview"}:
-            raise ValueError("mode must be normal or preview")
+        if self.mode != "normal":
+            raise ValueError("mode must be normal")
         _validate_version(self.input_version)
         _validate_mapping(self.payload)
 
@@ -62,7 +61,7 @@ class CommandReply:
 
     def __post_init__(self) -> None:
         _validate_identity(self.request_id, self.action_id, self.project_id, self.ui_generation)
-        if self.message_type != "command_reply" or self.source not in {"live", "sample"}:
+        if self.message_type != "command_reply" or self.source != "live":
             raise ValueError("invalid reply type or source")
         _validate_plain((self.status, self.reason_code, self.message))
         _validate_mapping(self.payload)

@@ -1,0 +1,178 @@
+{
+  "schema_version": 1,
+  "fixture_id": "phoxi-bule2_t-rim-camera",
+  "image": {
+    "image_id": "bule2_t-rim-native-annotated",
+    "uri": "raw_corners.png",
+    "width": 2064,
+    "height": 1544,
+    "pixel_origin": "top_left_pixel_center",
+    "pixel_axes": "u_right_v_down"
+  },
+  "camera": {
+    "camera_id": "phoxi-native",
+    "model": "pinhole",
+    "distortion_model": "brown_conrady",
+    "camera_axes": "opencv",
+    "K": [
+      [
+        2323.6050366985924,
+        0.0,
+        1042.8508003618392
+      ],
+      [
+        0.0,
+        2323.368954220168,
+        712.348497245048
+      ],
+      [
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "T_camera_from_workpiece": [
+      [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        1.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        1.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "length_unit": "mm",
+    "distortion_coefficients": [
+      -0.23378891738167948,
+      0.1621433487436711,
+      0.000986435361071993,
+      -0.00060796682324433,
+      -0.07137697108764807
+    ],
+    "distortion_order": [
+      "k1",
+      "k2",
+      "p1",
+      "p2",
+      "k3"
+    ]
+  },
+  "mesh": {
+    "uri": "rim_camera.stl",
+    "mesh_id": "bule2_t-rim-camera",
+    "mesh_revision": 1,
+    "length_unit": "mm",
+    "coordinate_frame": "camera"
+  },
+  "annotations": [
+    {
+      "id": "P0",
+      "kind": "point",
+      "pixel": [
+        897.3634567209745,
+        682.6163323022087
+      ]
+    },
+    {
+      "id": "marker_P0",
+      "kind": "point",
+      "pixel": [
+        901,
+        687
+      ]
+    },
+    {
+      "id": "P1",
+      "kind": "point",
+      "pixel": [
+        894.725443754938,
+        900.9411801356616
+      ]
+    },
+    {
+      "id": "marker_P1",
+      "kind": "point",
+      "pixel": [
+        898,
+        897
+      ]
+    },
+    {
+      "id": "P2",
+      "kind": "point",
+      "pixel": [
+        1059.0023819557352,
+        905.693252943945
+      ]
+    },
+    {
+      "id": "marker_P2",
+      "kind": "point",
+      "pixel": [
+        1054,
+        902
+      ]
+    },
+    {
+      "id": "P3",
+      "kind": "point",
+      "pixel": [
+        1062.2575297796916,
+        685.17171011049
+      ]
+    },
+    {
+      "id": "marker_P3",
+      "kind": "point",
+      "pixel": [
+        1058,
+        689
+      ]
+    },
+    {
+      "id": "outline",
+      "kind": "contour",
+      "closed": true,
+      "rings": [
+        {
+          "id": "outer",
+          "role": "outer",
+          "pixels": [
+            [
+              897.3634567209745,
+              682.6163323022087
+            ],
+            [
+              894.725443754938,
+              900.9411801356616
+            ],
+            [
+              1059.0023819557352,
+              905.693252943945
+            ],
+            [
+              1062.2575297796916,
+              685.17171011049
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}

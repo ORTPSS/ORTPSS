@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from core.contracts.model_messages import MODEL_DISPLAY_CONTROL
 
+from collections.abc import Callable
 from dataclasses import replace
 from os import environ
 from typing import Any
@@ -12,6 +13,7 @@ from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QMessageBox
 
 from core.contracts.model_messages import SurfaceProjectionUpdated
+from core.contracts.surface_path import SURFACE_PATH_ACTION, SurfacePathUpdated
 from core.contracts.ui_messages import (
     CAPABILITIES_ACTION,
     DEFECT_IMPORT_ACTION,
@@ -22,7 +24,6 @@ from core.contracts.ui_messages import (
     POSE_RECEIPT_QUERY,
     POSE_SESSION_CLOSE,
     POSE_UNDO_ACTION,
-    PREVIEW_SCENE_ACTION,
     RESOURCE_RELEASE_ACTION,
     TASK_CANCEL_ACTION,
     Capability,
@@ -42,15 +43,18 @@ _TERMINAL_TASK_STATUSES = {"succeeded", "failed", "cancelled"}
 
 
 class WorkbenchController(QObject):
+    path_csv_requested = Signal(str)
     availability_changed = Signal()
+    pose_preview_rejected = Signal(str)
+    pose_preview_changed = Signal(str)
 
     def __init__(
-        self, window, interactor, viewport, *, mode, tree, properties, layers,
+        self, window, interactor, viewport, *, tree, properties, layers,
         path_points, tasks, selection_label, on_live_select, resources=None, on_release=None,
         pose_context_available=None,
     ) -> None:
         super().__init__(window)
-        self.state = WorkbenchState(mode=mode)
+        self.state = WorkbenchState()
         self._model_history_enabled = environ.get("ORTPSS_MODEL_HISTORY", "1") != "0"
         self._gateway = CommandGateway(interactor) if interactor is not None else None
         self._window = window
@@ -65,6 +69,10 @@ class WorkbenchController(QObject):
         self._on_release = on_release
         self._pose_context_available = pose_context_available
         self._pose_history: dict[str, tuple[int, bool, bool]] = {}
+        self._pose_preview_requests: dict[str, str] = {}
+        self._pose_preview_versions: dict[str, int] = {}
+        self._pose_preview_drag_block: str | None = None
+        self._pose_preview_deferred = False
         self._resource_revision = 0
         self._live_tasks: dict[str, TaskEvent] = {}
         self._cleared_task_ids: set[str] = set()
@@ -80,11 +88,7 @@ class WorkbenchController(QObject):
             self, self.submit, self._status, self.availability_changed.emit,
         )
         self._layers.set_empty_message("当前未选择工件，也未载入缺陷场景。")
-        self._viewport = ViewportAdapter(
-            viewport,
-            on_pick=self.select if mode == "preview" else None,
-            on_clear_selection=(lambda: self.select(None)) if mode == "preview" else None,
-        )
+        self._viewport = ViewportAdapter(viewport)
         from ..workflows.projection_session import ProjectionSessionCoordinator
         self._projection_session = ProjectionSessionCoordinator(
             self, window=window, state=self.state, layers=layers, viewport=self._viewport,
@@ -92,6 +96,10 @@ class WorkbenchController(QObject):
             drop_pending=lambda request: self._pending.pop(request, None),
             undo_session=self._undo_session, changed=self.availability_changed.emit,
         )
+        from ..workflows.surface_path_session import SurfacePathSession
+        self._surface_paths = SurfacePathSession(self, self._projection_session, viewport, path_points)
+        self.availability_changed.connect(self._surface_paths.sync)
+        self.pose_preview_changed.connect(self._surface_paths.sync)
         tree.entity_selected.connect(
             self._on_tree_selection
         )
@@ -100,15 +108,13 @@ class WorkbenchController(QObject):
         tree.expansion_changed.connect(self._on_tree_expansion)
         tree.filter_started.connect(self._begin_tree_filter)
         tree.filter_committed.connect(self._commit_tree_filter)
-        layers.layer_visibility_changed.connect(self.set_layer_visible)
-        layers.layer_opacity_changed.connect(self.set_layer_opacity)
         layers.defect_opacity_changed.connect(self.set_defect_opacity)
         layers.opacity_started.connect(self._begin_opacity)
         layers.opacity_finished.connect(self._end_opacity)
         layers.defect_annotation_activated.connect(self._edit_projection_annotation)
         tasks.selection_changed.connect(self.availability_changed)
         tasks.clear_finished_requested.connect(self._clear_finished_tasks)
-        tasks.set_clear_finished_visible(mode == "normal")
+        tasks.set_clear_finished_visible(True)
         if resources is not None:
             resources.selection_changed.connect(self.availability_changed)
 
@@ -131,46 +137,49 @@ class WorkbenchController(QObject):
 
     def start(self) -> None:
         self.submit(CAPABILITIES_ACTION)
-        if self.state.mode == "preview":
-            self.load_preview("sample")
 
-    def send_model_display(self, payload: dict) -> bool:
-        if self._gateway is None or self.state.mode != "normal":
+    def send_model_display(self, payload: dict, *, on_request: Callable[[str], None] | None = None) -> bool:
+        if self._gateway is None:
             return False
         command = self._gateway.create(
             MODEL_DISPLAY_CONTROL, project_id=self.state.project_id,
-            ui_generation=self.state.generation, payload=payload, mode=self.state.mode,
+            ui_generation=self.state.generation, payload=payload,
         )
+        if on_request is not None:
+            on_request(command.request_id)
         return self._gateway.send(command)
 
-    def load_preview(self, scene_id: str) -> None:
-        if self.state.mode != "preview":
-            return
-        self.state.generation += 1
-        self._pending.clear()
-        self.submit(PREVIEW_SCENE_ACTION, {"scene_id": scene_id})
+    def has_pending_model_imports(self) -> bool:
+        return (any(command.action_id == "import.workpiece" for command in self._pending.values())
+                or any(event.diagnostics.get("action_id") == "import.workpiece"
+                       and event.status not in _TERMINAL_TASK_STATUSES for event in self._live_tasks.values()))
 
     def submit(self, action_id: str, payload: dict | None = None, *, history_move_id: int | None = None,
-               model_batch=None) -> str | None:
+               model_batch=None, pose_preview=False) -> str | None:
+        if action_id == "import.workpiece":
+            display = getattr(self._window, "_model_display", None)
+            if display is not None and display.fallback_in_progress() is True:
+                self._status("正在回退模型显示，请稍后导入。")
+                return None
         if self._gateway is None:
             self._status("请求通路不可用")
             return None
         state = self.state
         payload = dict(payload or {})
         tracked = None
-        if state.mode == "normal" and action_id not in (POSE_RECEIPT_QUERY, POSE_RECEIPT_ACK, POSE_SESSION_CLOSE):
+        if action_id not in (POSE_RECEIPT_QUERY, POSE_RECEIPT_ACK, POSE_SESSION_CLOSE):
             self._viewport.viewport.finish_camera_wheel()
         models = self._undo_session.models
         capability = self._capabilities.get(POSE_PLAYBACK_ACTION)
         model_history_available = self._model_history_enabled and (capability is None or capability.available)
         block = payload.get("block")
         model_play = action_id == POSE_PLAYBACK_ACTION and str(payload.get("pose_operation_id", "")).startswith("model:")
-        if state.mode == "normal" and action_id == "import.workpiece":
+        if action_id == "import.workpiece":
             if model_history_available and isinstance(payload.get("path"), str) and payload["path"].strip():
                 tracked = self._undo_session.prepare_model(action_id, payload, batch=model_batch)
             else:
                 tracked = self._undo_session.prepare_import(payload.get("path"))
-        elif state.mode == "normal" and (model_play or action_id == RESOURCE_RELEASE_ACTION):
+        elif (model_play or action_id == RESOURCE_RELEASE_ACTION):
             if model_play and models.replay is not None:
                 replay = models.replay
                 target = models.playback_capture(replay.remaining[0], replay.send_direction)
@@ -184,7 +193,7 @@ class WorkbenchController(QObject):
                 return None
             if model_history_available and target is not None:
                 tracked = self._undo_session.prepare_model(action_id, payload, target)
-        elif state.mode == "normal" and action_id in (*POSE_HISTORY_ACTIONS, "model.transform", POSE_PLAYBACK_ACTION):
+        elif action_id in (*POSE_HISTORY_ACTIONS, "model.transform", POSE_PLAYBACK_ACTION):
             target = self.state.entities.get(f"live:{block}", {}).get("projection_target")
             if capability is not None and capability.available and target is not None:
                 tracked = self._undo_session.prepare_pose(action_id, payload, target, history_move_id)
@@ -194,21 +203,79 @@ class WorkbenchController(QObject):
             entity_ids=(state.selected_id,) if state.selected_id else (),
             ui_generation=state.generation,
             payload=payload,
-            mode=state.mode,
         )
+        if action_id == SURFACE_PATH_ACTION and not self._surface_paths.begin(command):
+            self._status("当前无法提交轨迹规划，请确认工件和规划状态。")
+            return None
         self._pending[command.request_id] = command
+        if pose_preview and action_id == "model.transform" and isinstance(block, str):
+            self._pose_preview_requests[block] = command.request_id
+            self._pose_preview_versions.pop(block, None)
+            if self._pose_preview_drag_block == block:
+                self.end_pose_preview(restore=False)
+            else:
+                self.pose_preview_changed.emit(block)
         if tracked is not None:
             self._undo_session.track(command.request_id, tracked)
         if action_id == DEFECT_PROJECT_ACTION:
             self._projection_session.begin(command)
         self.availability_changed.emit()
         if not self._gateway.send(command) and self._pending.pop(command.request_id, None):
+            self._finish_pose_preview(block, command.request_id, restore=True)
             self._undo_session.reject(command.request_id)
             self._status("未收到请求回复")
             if action_id == DEFECT_PROJECT_ACTION:
                 self._projection_session.reject(command.request_id, "未收到贴面任务回复。")
+            elif action_id == SURFACE_PATH_ACTION:
+                self._surface_paths.reject(command.request_id, "未收到轨迹规划任务回复。")
             self.availability_changed.emit()
         return command.request_id
+
+    def begin_pose_preview(self, block: str) -> None:
+        self._pose_preview_drag_block = block
+        self.pose_preview_changed.emit(block)
+
+    def end_pose_preview(self, *, restore=True) -> None:
+        block, self._pose_preview_drag_block = self._pose_preview_drag_block, None
+        deferred, self._pose_preview_deferred = self._pose_preview_deferred, False
+        if block is not None:
+            if restore and deferred:
+                self.pose_preview_rejected.emit(block)
+            if restore:
+                self.pose_preview_changed.emit(block)
+
+    def pose_preview_active(self, block: str) -> bool:
+        return self._pose_preview_drag_block == block or block in self._pose_preview_requests
+
+    def pose_preview_allows_geometry(self, block: str, version: int) -> bool:
+        if self._pose_preview_drag_block == block:
+            return False
+        if block not in self._pose_preview_requests:
+            return True
+        committed = self._pose_preview_versions.get(block)
+        return committed is not None and version >= committed
+
+    def pose_preview_geometry_installed(self, block: str, version: int) -> None:
+        if block in self._pose_preview_versions and self.pose_preview_allows_geometry(block, version):
+            self._pose_preview_versions.pop(block)
+            self._pose_preview_requests.pop(block, None)
+            self.pose_preview_changed.emit(block)
+
+    def _finish_pose_preview(self, block, request_id, *, restore, version=None):
+        if not isinstance(block, str) or self._pose_preview_requests.get(block) != request_id:
+            return
+        if not restore and type(version) is int:
+            # The success event identifies the committed version. Wait for its geometry.
+            self._pose_preview_versions[block] = version
+        else:
+            self._pose_preview_versions.pop(block, None)
+            self._pose_preview_requests.pop(block)
+            if restore:
+                if self._pose_preview_drag_block == block:
+                    self._pose_preview_deferred = True
+                else:
+                    self.pose_preview_rejected.emit(block)
+        self.pose_preview_changed.emit(block)
 
     def import_workpieces(self, paths) -> None:
         paths = tuple(dict.fromkeys(paths))
@@ -229,6 +296,9 @@ class WorkbenchController(QObject):
                 self._undo_session.models._finish_batch(batch)
 
     def handle_result(self, result: Any) -> bool:
+        if isinstance(result, SurfacePathUpdated):
+            self._surface_paths.on_result(result)
+            return True
         if isinstance(result, SurfaceProjectionUpdated):
             self._projection_session._show_projection(result)
             return True
@@ -237,7 +307,7 @@ class WorkbenchController(QObject):
             return True
         if isinstance(result, ResourceSnapshot):
             if (
-                self.state.mode == "normal" and self._resources is not None
+                self._resources is not None
                 and result.revision >= self._resource_revision
             ):
                 previous_blocks = {row["block"] for row in self._resources._rows.values()
@@ -274,13 +344,12 @@ class WorkbenchController(QObject):
         if not isinstance(result, CommandReply):
             return False
         command = self._pending.get(result.request_id)
-        expected_source = "sample" if self.state.mode == "preview" else "live"
         if (
             command is None
             or result.action_id != command.action_id
             or result.ui_generation != self.state.generation
             or result.project_id != command.project_id
-            or result.source != expected_source
+            or result.source != "live"
         ):
             return True
         if result.action_id in (POSE_RECEIPT_QUERY, POSE_RECEIPT_ACK, POSE_SESSION_CLOSE):
@@ -292,9 +361,12 @@ class WorkbenchController(QObject):
             self.availability_changed.emit()
             return True
         if result.status != "accepted":
+            if result.action_id == "model.transform" and result.status == "rejected":
+                self._finish_pose_preview(command.payload.get("block"), result.request_id, restore=True)
             self._undo_session.reject(result.request_id, confirmed=result.status == "rejected")
         if (result.status != "accepted" or result.action_id in (TASK_CANCEL_ACTION, *POSE_HISTORY_ACTIONS)
-                or result.action_id in {"import.workpiece", "model.transform", DEFECT_PROJECT_ACTION, POSE_PLAYBACK_ACTION}):
+                or result.action_id in {"import.workpiece", "model.transform", DEFECT_PROJECT_ACTION,
+                                        POSE_PLAYBACK_ACTION, SURFACE_PATH_ACTION}):
             self._pending.pop(result.request_id, None)
         if result.status == "succeeded" and result.action_id == CAPABILITIES_ACTION:
             self._capabilities = {
@@ -304,11 +376,6 @@ class WorkbenchController(QObject):
             display = self._capabilities.get(MODEL_DISPLAY_CONTROL)
             if display is not None and display.available:
                 self._window._model_display.start()
-        elif result.action_id == PREVIEW_SCENE_ACTION:
-            if result.status == "succeeded":
-                self._show_scene(result.payload)
-            else:
-                self._window.statusBar().showMessage(result.message or f"请求状态 {result.status}")
         elif result.action_id == RESOURCE_RELEASE_ACTION and result.status == "succeeded":
             self._resource_revision = max(self._resource_revision, result.payload["revision"])
             block = result.payload["block"]
@@ -320,6 +387,9 @@ class WorkbenchController(QObject):
         elif result.action_id == DEFECT_PROJECT_ACTION:
             if result.status != "accepted" and result.request_id == self._projection_request:
                 self._projection_session.reject(result.request_id, result.message)
+        elif result.action_id == SURFACE_PATH_ACTION:
+            if result.status != "accepted":
+                self._surface_paths.reject(result.request_id, result.message)
         elif result.action_id in (*POSE_HISTORY_ACTIONS, "model.transform", "import.workpiece", POSE_PLAYBACK_ACTION) and result.status == "accepted":
             # The correlated TaskEvent owns the progress and final message.
             pass
@@ -330,7 +400,7 @@ class WorkbenchController(QObject):
 
     def _update_task(self, event: TaskEvent) -> None:
         if (
-            self.state.mode != "normal" or event.ui_generation != self.state.generation
+            event.ui_generation != self.state.generation
             or event.project_id != self.state.project_id
         ):
             return
@@ -342,7 +412,13 @@ class WorkbenchController(QObject):
             return
         self._live_tasks[event.task_id] = event
         self._projection_session.on_task(event)
+        self._surface_paths.on_task(event)
         block = event.diagnostics.get("block")
+        if event.diagnostics.get("action_id") == "model.transform" and event.status in _TERMINAL_TASK_STATUSES:
+            receipt = event.diagnostics.get("pose_receipt")
+            version = receipt.get("version") if isinstance(receipt, dict) else None
+            self._finish_pose_preview(block, event.request_id, restore=event.status != "succeeded",
+                                      version=version if type(version) is int else event.diagnostics.get("version"))
         if block:
             active = self._active_block_tasks.setdefault(block, set())
             if event.status in {"queued", "running", "cancelling"}:
@@ -388,8 +464,6 @@ class WorkbenchController(QObject):
             self._resources.request_snapshot()
 
     def _clear_finished_tasks(self) -> None:
-        if self.state.mode != "normal":
-            return
         # Keep the bounded event cache for reconciliation and late-event rejection.
         self._cleared_task_ids.update(
             item.task_id for item in self._live_tasks.values() if item.status in _TERMINAL_TASK_STATUSES
@@ -405,31 +479,11 @@ class WorkbenchController(QObject):
             for item in visible
         ])
 
-    def _show_scene(self, scene: dict) -> None:
-        self.state.project_id = scene["project_id"]
-        self.state.entities = {entity["entity_id"]: entity for entity in scene["entities"]}
-        self.state.layers = {layer["layer_id"]: layer for layer in scene["layers"]}
-        self._tree.set_entities(scene["entities"])
-        self._properties.set_entity(None)
-        self._layers.set_layers(scene["layers"])
-        self._path_points.set_points(scene["points"])
-        self._tasks.set_tasks(scene["tasks"])
-        loaded = self._viewport.load_scene(scene["entities"])
-        self.select(None)
-        for layer in scene["layers"]:
-            self.set_layer_visible(layer["layer_id"], layer["visible"])
-            self.set_layer_opacity(layer["layer_id"], layer["opacity"])
-        self._status("已载入样例场景" if loaded else "预览数据已载入，3D 视口不可用")
-        if scene["scene_id"] == "empty":
-            self._status("空场景，可从预览菜单重新载入样例")
-
     def select(self, entity_id: str | None) -> None:
         entity = self.state.entities.get(entity_id)
         self.state.selected_id = entity_id if entity else None
         self._tree.set_selected(self.state.selected_id)
         self._properties.set_entity(entity)
-        if self.state.mode == "preview":
-            self._viewport.set_selected(self.state.selected_id)
         self._selection_label.setText(f"对象 · {entity['name']}" if entity else "未选择对象")
         self._projection_session._sync_projection_target()
         self.availability_changed.emit()
@@ -485,6 +539,7 @@ class WorkbenchController(QObject):
         entity["visible"] = self._saved_visibility.get((block, frame_id), entity.get("visible", True))
         entity["workpiece_frame_id"] = frame_id
         entity["projection_target"] = (block, source, revision, frame_id, source_path)
+        self._surface_paths.record_version(block, frame_id, revision)
         self._tree.set_model_visible(entity["entity_id"], entity["visible"])
         self._projection_session._sync_projection_target()
 
@@ -502,6 +557,10 @@ class WorkbenchController(QObject):
 
     def remove_live_model(self, block: str, *, retain=False) -> None:
         self._pose_history.pop(block, None)
+        if self._pose_preview_drag_block == block:
+            self.end_pose_preview(restore=False)
+        self._pose_preview_requests.pop(block, None)
+        self._pose_preview_versions.pop(block, None)
         entity_id = f"live:{block}"
         entity = self.state.entities.pop(entity_id, None)
         if entity is None:
@@ -524,6 +583,7 @@ class WorkbenchController(QObject):
             self._saved_visibility.pop((block, frame), None)
             self._undo_session.models.presentations.pop((block, frame), None)
             self._undo_session.invalidate_workpiece(block, frame)
+            self._surface_paths.forget(block, frame)
             self._projection_session.discard_scene_for_model(frame)
 
     def _accept_model_release(self, block, receipt):
@@ -560,6 +620,7 @@ class WorkbenchController(QObject):
         return self._projection_session._invalidate_projection(status, cancel=cancel)
 
     def close_projection(self):
+        self._surface_paths.close()
         return self._projection_session.close_projection()
 
     def _show_projection(self, message: SurfaceProjectionUpdated):
@@ -577,7 +638,7 @@ class WorkbenchController(QObject):
 
     def can_rerun_task(self) -> bool:
         task = self._tasks.selected_task()
-        return bool(self.state.mode == "normal" and task and task.get("status") == "cancelled"
+        return bool(task and task.get("status") == "cancelled"
                     and self._projection_session.can_rerun(task["task_id"]))
 
     def _block_has_active_task(self, block: str) -> bool:
@@ -685,15 +746,12 @@ class WorkbenchController(QObject):
         ) == QMessageBox.StandardButton.Yes
 
     def _on_tree_selection(self, entity: dict | None) -> None:
-        if self.state.mode == "normal":
-            select = self.select_user_model if self._tree.tree.handling_input else self._on_live_select
-            select(entity["name"] if entity else None, entity["block"] if entity else None)
-            return
-        self.select(entity["entity_id"] if entity else None)
+        select = self.select_user_model if self._tree.tree.handling_input else self._on_live_select
+        select(entity["name"] if entity else None, entity["block"] if entity else None)
 
     def _on_tree_expansion(self, entity_id, expanded):
         entity = self.state.entities.get(entity_id)
-        if self.state.mode != "normal" or entity is None:
+        if entity is None:
             return
         self._viewport.viewport.finish_camera_wheel()
         label = f'{"展开" if expanded else "收起"} {entity["name"]}'
@@ -703,14 +761,13 @@ class WorkbenchController(QObject):
                                         dependencies=(dependency,))
 
     def _on_tree_click(self, entity_id):
-        if self.state.mode == "normal" and self.state.selected_id == entity_id:
+        if self.state.selected_id == entity_id:
             self._viewport.viewport.finish_camera_wheel()
             self._undo_session.selection_changed()
 
     def _begin_tree_filter(self):
-        if self.state.mode == "normal":
-            self._viewport.viewport.finish_camera_wheel()
-            self._filter_token = self._undo_session.history.reserve("筛选工程资源")
+        self._viewport.viewport.finish_camera_wheel()
+        self._filter_token = self._undo_session.history.reserve("筛选工程资源")
 
     def _commit_tree_filter(self, before, after):
         token, self._filter_token = self._filter_token, None
@@ -759,89 +816,52 @@ class WorkbenchController(QObject):
         self._undo_session.selection_changed()
         return True
 
-    def set_layer_visible(self, layer_id: str, visible: bool) -> None:
-        layer = self.state.layers.get(layer_id)
-        if layer is None:
-            return
-        before = layer["visible"]
-        self._apply_layer_visibility(layer_id, visible)
-        if self.state.mode == "normal":
-            self._viewport.viewport.finish_camera_wheel()
-            self._undo_session.record_value(f'{"显示" if visible else "隐藏"} {layer["name"]}', before, visible,
-                                            lambda value: self._apply_layer_visibility(layer_id, value))
-
-    def _apply_layer_visibility(self, layer_id, visible) -> bool:
-        if layer_id not in self.state.layers:
-            return False
-        self.state.layers[layer_id]["visible"] = visible
-        self._layers.sync_layer_visibility(layer_id, visible)
-        self._viewport.set_layer_visible(layer_id, visible)
-        selected = self.state.entities.get(self.state.selected_id)
-        if selected and selected.get("layer_id") == layer_id:
-            self._viewport.set_selected(self.state.selected_id if visible else None)
-        return True
-
-    def set_layer_opacity(self, layer_id: str, opacity: float) -> None:
-        self._set_opacity("layer", layer_id, opacity)
-
     def set_defect_opacity(self, kind: str, opacity: float) -> None:
-        self._set_opacity("defect", kind, opacity)
-
-    def _opacity(self, section, key):
-        if section == "defect":
-            return self._viewport.projection_opacity(key)
-        layer = self.state.layers.get(key)
-        return layer["opacity"] if layer is not None else None
-
-    def _opacity_label(self, section, key):
-        if section == "defect":
-            name = {"point": "缺陷点", "contour": "轮廓线"}[key]
-        else:
-            name = self.state.layers[key]["name"]
-        return f"调整{name}不透明度"
-
-    def _set_opacity(self, section, key, opacity):
-        before = self._opacity(section, key)
+        before = self._viewport.projection_opacity(kind)
         if before is None:
             return
-        self._apply_opacity(section, key, opacity)
-        if self.state.mode == "normal" and self._opacity_gesture is None:
+        self._apply_opacity(kind, opacity)
+        if self._opacity_gesture is None:
             self._viewport.viewport.finish_camera_wheel()
-            self._record_opacity(section, key, before, opacity)
+            self._record_opacity(kind, before, opacity)
 
-    def _apply_opacity(self, section, key, opacity) -> bool:
-        if self._opacity(section, key) is None:
+    def _apply_opacity(self, kind, opacity) -> bool:
+        if self._viewport.projection_opacity(kind) is None:
             return False
-        if section == "defect":
-            self._viewport.set_projection_opacity(key, opacity)
-        else:
-            self.state.layers[key]["opacity"] = opacity
-            self._viewport.set_layer_opacity(key, opacity)
-        self._layers.sync_opacity(section, key, opacity)
+        self._viewport.set_projection_opacity(kind, opacity)
+        self._layers.sync_opacity(kind, opacity)
         return True
 
-    def _begin_opacity(self, section, key):
-        before = self._opacity(section, key)
-        if self.state.mode == "normal" and before is not None:
+    @staticmethod
+    def _opacity_label(kind):
+        name = {"point": "缺陷点", "contour": "轮廓线"}[kind]
+        return f"调整{name}不透明度"
+
+    def _begin_opacity(self, kind):
+        before = self._viewport.projection_opacity(kind)
+        if before is not None:
             self._viewport.viewport.finish_camera_wheel()
-            token = self._undo_session.history.reserve(self._opacity_label(section, key))
-            self._opacity_gesture = (section, key, before, token)
+            token = self._undo_session.history.reserve(self._opacity_label(kind))
+            self._opacity_gesture = (kind, before, token)
             self.availability_changed.emit()
 
-    def _end_opacity(self, section, key, cancelled):
+    def _end_opacity(self, kind, cancelled):
         gesture = self._opacity_gesture
-        if gesture is None or gesture[:2] != (section, key):
+        if gesture is None or gesture[0] != kind:
             return
         self._opacity_gesture = None
-        before, token = gesture[2:]
-        self._record_opacity(section, key, before, before if cancelled else self._opacity(section, key), token)
+        _, before, token = gesture
+        self._record_opacity(kind, before, before if cancelled else self._viewport.projection_opacity(kind), token)
         self.availability_changed.emit()
 
-    def _record_opacity(self, section, key, before, after, token=None):
-        self._undo_session.record_value(self._opacity_label(section, key), before, after,
-                                        lambda value: self._apply_opacity(section, key, value), token=token)
+    def _record_opacity(self, kind, before, after, token=None):
+        self._undo_session.record_value(self._opacity_label(kind), before, after,
+                                        lambda value: self._apply_opacity(kind, value), token=token)
 
     def dispatch(self, action_id: str, text: str) -> None:
+        if action_id in ("export.path_csv", "export.path_csv_directory"):
+            self.path_csv_requested.emit(action_id)
+            return
         self._viewport.viewport.finish_camera_wheel()
         if action_id in ("history.undo", "history.redo"):
             self._undo_session.move(action_id.rsplit(".", 1)[1])
@@ -864,12 +884,8 @@ class WorkbenchController(QObject):
                 self._projection_session.rerun(self._tasks.selected_task()["task_id"])
         elif action_id in (DEFECT_IMPORT_ACTION, DEFECT_PROJECT_ACTION):
             self._open_projection(action_id)
-        elif action_id == "preview.sample":
-            self.load_preview("sample")
-        elif action_id == "preview.empty" or (
-            action_id == "project.close" and self.state.mode == "preview"
-        ):
-            self.load_preview("empty")
+        elif action_id == SURFACE_PATH_ACTION:
+            self._surface_paths.open()
         elif action_id == "project.close":
             self._status("当前没有已打开的工程")
         elif action_id == "view.fit":
@@ -880,10 +896,8 @@ class WorkbenchController(QObject):
             entity = self.state.entities.get(self.state.selected_id)
             if entity is None:
                 self._status("请在项目树选择一个可视对象")
-            elif self.state.mode == "normal":
+            else:
                 self._change_camera(f'定位 {entity["name"]}', lambda: self._viewport.focus(entity["block"]))
-            elif not self._viewport.focus(entity["entity_id"]):
-                self._status("选中对象当前不可见")
         elif action_id == "help.about":
             QMessageBox.about(self._window, "关于 ORTPSS", "ORTPSS 涂装修复工作台")
         elif action_id == "help.workflow":
@@ -921,7 +935,7 @@ class WorkbenchController(QObject):
         before = viewport.camera_state()
         result = operate()
         after = viewport.camera_state()
-        if self.state.mode == "normal" and before is not None and after is not None and result is not False:
+        if before is not None and after is not None and result is not False:
             self._undo_session.record_camera(viewport, before, after, label=label)
 
     def _show_entry_status(self, action_id: str, text: str) -> None:

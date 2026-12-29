@@ -86,7 +86,7 @@ class ModuleInteraction:
             from business.modules.ui_shell import reply_to
             try:
                 reply = reply_to(
-                    signal, status="rejected", source="sample" if request.get("mode") == "preview" else "live",
+                    signal, status="rejected", source="live",
                     reason_code="unknown_ui_command", message="未知的工作台命令。",
                 )
             except (TypeError, ValueError):

@@ -18,8 +18,6 @@ Library\\bin 加入 DLL 搜索路径，避免 numpy BLAS/LAPACK 延迟加载致�
 运行方式（3D 视口实时渲染）：
     python src/main.py
 
-隔离的界面预览：
-    python src/main.py --ui-preview
 """
 
 from __future__ import annotations
@@ -27,8 +25,6 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from collections.abc import Callable
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -148,7 +144,7 @@ def build_app_context(
     )
     biz.set_output_interactor(output)
     svc.set_task_event_callback(biz.on_result)
-    _register_workbench_handlers(biz, "normal")
+    _register_workbench_handlers(biz)
 
     # 文件打开 / 导入：统一 file_open 链路，按 file_type 分发（STL 经服务层）
     biz.register_handler(
@@ -173,9 +169,10 @@ def build_app_context(
     )
 
 
-def _register_workbench_handlers(biz: BusinessScheduler, mode: str) -> None:
+def _register_workbench_handlers(biz: BusinessScheduler) -> None:
     from business.modules.ui_operations import workbench_operations
     from core.contracts.model_messages import MODEL_DISPLAY_CONTROL
+    from core.contracts.surface_path import SURFACE_PATH_ACTION
     from core.contracts.ui_messages import POSE_WORKBENCH_ACTIONS
     from core.contracts.thickness_messages import THICKNESS_ACTIONS, thickness_enabled
     from interaction.gui.actions import ACTION_SPECS
@@ -184,40 +181,16 @@ def _register_workbench_handlers(biz: BusinessScheduler, mode: str) -> None:
     unsupported.extend(POSE_WORKBENCH_ACTIONS)
     unsupported.extend(("model.transform", MODEL_DISPLAY_CONTROL))
     legacy = [spec.action_id for spec in ACTION_SPECS if spec.route == "legacy"]
-    connected = workbench_operations(biz) if mode == "normal" else None
+    connected = workbench_operations(biz)
     if connected and not thickness_enabled():
         for action in THICKNESS_ACTIONS:
             connected.pop(action, None)
     register_ui_handlers(
-        biz, unsupported, legacy, mode=mode,
+        biz, unsupported, legacy,
         connected_handlers=connected,
-    )
-
-
-def build_preview_context(data_directory: Path | Callable[[], Path] | None = None) -> SimpleNamespace:
-    """沿同一成果通路回传固定样例，不创建内存管理器、服务池或文件写入器。"""
-    from business.modules.ui_preview import PreviewSceneHandler
-    from core.contracts.ui_messages import PREVIEW_SCENE_ACTION
-    from service.preview_scene_reader import DEFAULT_PREVIEW_DATA_DIR, PreviewSceneReader
-
-    reader = PreviewSceneReader(data_directory or DEFAULT_PREVIEW_DATA_DIR)
-    log_svc = LoggingService(level=INFO, console=True)
-    biz = BusinessScheduler(log_service=log_svc)
-    interactor = InputInteractor(sink=biz.acquisition.receive, log_service=log_svc)
-    display = Display(log_service=log_svc)
-    output = OutputInteractor(display=display, log_service=log_svc)
-    biz.set_output_interactor(output)
-    _register_workbench_handlers(biz, "preview")
-    biz.register_handler(PREVIEW_SCENE_ACTION, PreviewSceneHandler(biz.on_result, reader.read))
-    return SimpleNamespace(
-        log_svc=log_svc,
-        svc=None,
-        biz=biz,
-        interactor=interactor,
-        throttle=None,
-        output=output,
-        display=display,
-        preview_reader=reader,
+        unavailable_reasons={SURFACE_PATH_ACTION: (
+            "dependency_unavailable", "曲面轨迹规划需要可加载的 Shapely 2.x 和 GEOS 3.10 或更新版本。",
+        )},
     )
 
 
@@ -288,7 +261,6 @@ def main(argv: list[str] | None = None) -> int:
     import traceback
 
     parser = argparse.ArgumentParser(description="ORTPSS 工作台")
-    parser.add_argument("--ui-preview", action="store_true", help="启动隔离的界面预览")
     parser.add_argument("--workers", type=_positive_int, help="服务线程数，覆盖 ORTPSS_WORKERS")
     parser.add_argument("--blas-threads", type=_positive_int, help="单项任务的 BLAS 线程预算，覆盖 ORTPSS_BLAS_THREADS")
     args = parser.parse_args(argv)
@@ -303,40 +275,28 @@ def main(argv: list[str] | None = None) -> int:
     if blas_threads is None and os.environ.get("ORTPSS_BLAS_THREADS"):
         blas_threads = _positive_int(os.environ["ORTPSS_BLAS_THREADS"])
     _configure_native_threads(cpus, workers, blas_threads)
-    app = ctx = preview = None
+    app = ctx = None
     try:
         from PySide6.QtWidgets import QApplication
 
-        from interaction.gui.preview_window_session import create_workbench_window
+        from interaction.gui.workbench_window import create_workbench_window
 
         app = QApplication([sys.argv[0]])
         app.setApplicationName("ORTPSS")
 
         # BLAS/LAPACK 自检：不可用时 PCA 等线性代数运算会致命崩溃
         # （进程级异常无法捕获），提前给出明确提示而非导入时静默退出
-        if not args.ui_preview:
-            _check_blas()
+        _check_blas()
 
         try:
             vtk_cpu = _vtk_cpu_backend()
         except ImportError:
             vtk_cpu = {"vtk_backend": "unavailable"}
-        if args.ui_preview:
-            from interaction.gui.preview_directory import PreviewDirectory
-            from interaction.gui.preview_window_session import PreviewWindowSession
-            from service.preview_scene_reader import DEFAULT_PREVIEW_DATA_DIR
-
-            preview_directory = PreviewDirectory(DEFAULT_PREVIEW_DATA_DIR)
-            preview = PreviewWindowSession(
-                lambda: build_preview_context(lambda: preview_directory.path), preview_directory,
-            )
-            window, ctx = preview.open()
-        else:
-            ctx = build_app_context(max_workers=workers)
-            window = create_workbench_window(ctx, mode="normal")
-            window.show()
+        ctx = build_app_context(max_workers=workers)
+        window = create_workbench_window(ctx, mode="normal")
+        window.show()
         ctx.log_svc.info(
-            "runtime_parallelism", logical_cpus=cpus, service_workers=0 if args.ui_preview else workers,
+            "runtime_parallelism", logical_cpus=cpus, service_workers=workers,
             openblas_budget=os.environ["OPENBLAS_NUM_THREADS"],
             mkl_budget=os.environ["MKL_NUM_THREADS"],
             blis_budget=os.environ["BLIS_NUM_THREADS"],
@@ -374,9 +334,7 @@ def main(argv: list[str] | None = None) -> int:
             print("警告: 无法弹出错误对话框", file=sys.stderr)
         return 1
     finally:
-        if preview is not None:
-            preview.close()
-        if ctx is not None and not args.ui_preview:
+        if ctx is not None:
             ctx.display.set_sink(None)
             if ctx.throttle is not None:
                 ctx.throttle.stop()

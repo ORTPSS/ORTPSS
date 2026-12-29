@@ -27,6 +27,7 @@ from functools import partial
 from copy import deepcopy
 from collections.abc import Callable
 from concurrent.futures import CancelledError, Future
+from time import monotonic
 from typing import Any
 
 from core.contracts.ui_messages import (
@@ -37,6 +38,10 @@ from core.contracts.model_messages import (
     ModelDisplayIdentity, ModelDisplayNotice, ModelUpdated, PcaUpdated, SurfaceProjectionUpdated,
 )
 from core.contracts.thickness_messages import ThicknessResult
+from core.contracts.surface_path import (
+    SOURCE_PROJECTION_ALGORITHM, SURFACE_PATH_ALGORITHM, PathBoundaryError, SurfacePathUpdated, input_digest,
+)
+from core.contracts.workpiece_geometry import geometry_for
 
 from .task_registry import TaskSpec, build_task_specs
 from .execution.network_hardware_comm import NetworkHardwareComm
@@ -268,8 +273,8 @@ class ServiceManager:
             return False
         handler = spec.handler
         if spec.execution_mode == "long":
-            if "history_session" in params:
-                if not spec.pose_state or spec.block_policy not in {"pose", "stl"}:
+            if spec.pose_state and "history_session" in params:
+                if spec.block_policy not in {"pose", "stl"}:
                     return False
                 return self._submit_pose_operation(task_id, kind, handler, params, request_context)
             if kind == POSE_PLAYBACK_ACTION:
@@ -380,6 +385,7 @@ class ServiceManager:
                 **({"reason_code": task["reason_code"]} if "reason_code" in task else {}),
                 **task.get("pose_history", {}),
                 **({"pose_receipt": task["pose_receipt"]} if "pose_receipt" in task else {}),
+                **({"path_boundary": task["path_boundary"]} if "path_boundary" in task else {}),
             },
         )
 
@@ -410,8 +416,7 @@ class ServiceManager:
                 report_status({"pose_receipt_status": registration.status, "pose_receipt": registration.receipt})
             return registration.status in {"pending", "duplicate"}
         operation = (session, number, fingerprint)
-        params["pose_operation"] = operation
-        if self._submit_long_task(task_id, kind, handler, params, context):
+        if self._submit_long_task(task_id, kind, handler, params, context, pose_operation=operation):
             return True
         self._finish_pose_operation(operation, {"committed": False, "effect": False, "reason": "工件正忙"})
         return False
@@ -476,7 +481,7 @@ class ServiceManager:
                     result["delivery_error"] = str(exc)
         on_result({"operation": action, **result})
 
-    def _submit_long_task(self, task_id, kind, handler, params, context=None) -> bool:
+    def _submit_long_task(self, task_id, kind, handler, params, context=None, *, pose_operation=None) -> bool:
         with self._lock:
             if self._tasks.get(task_id, {}).get("status") in _ACTIVE:
                 return False
@@ -489,6 +494,9 @@ class ServiceManager:
                 "kind": kind, "params": params, "block_name": block_name,
                 "status": "queued", "message": "", "request_context": dict(context or {}),
             }
+            # Only a registered pose operation can supply receipt metadata.
+            if pose_operation is not None:
+                task["pose_operation"] = pose_operation
             self._tasks[task_id] = task
             self._resource_revision += 1
             event = self._task_snapshot(task_id, task)
@@ -582,7 +590,7 @@ class ServiceManager:
             task["status"] = status
             self._resource_revision += 1
             task_spec = self._task_specs().get(task["kind"])
-            operation = task["params"].get("pose_operation")
+            operation = task.get("pose_operation")
             if operation is not None:
                 session, number, _fingerprint = operation
                 if recovered is not None:
@@ -609,6 +617,8 @@ class ServiceManager:
                 task["error"] = str(error)
                 if isinstance(error, StaleProjectionMesh):
                     task["reason_code"] = "stale_mesh"
+                elif isinstance(error, PathBoundaryError):
+                    task["path_boundary"] = error.location
             if task_spec is not None and task_spec.pose_state and task.get("block_name"):
                 task["pose_history"] = self._model_transform.history_flags(task["block_name"])
             event = self._task_snapshot(task_id, task)
@@ -659,7 +669,7 @@ class ServiceManager:
 
     def _handle_stl_import(
         self, task_id: str, path: str, block_name: str | None = None, *,
-        pose_operation: tuple | None = None, allow_loss: bool = False,
+        allow_loss: bool = False,
         expected_version: int | None = None, expected_workpiece_frame_id: str | None = None,
         expected_source_sha256: str | None = None,
     ) -> Future | None:
@@ -678,6 +688,7 @@ class ServiceManager:
             raise RuntimeError("动态内存管理器不可用")
         with self._lock, dyn.guard_lifecycle():
             task = self._tasks[task_id]
+            pose_operation = task.get("pose_operation")
             if dyn.get_block(block) is None:
                 if not ext.receive_task(task_id, block):
                     raise RuntimeError(f"分配内存块失败：{block}")
@@ -923,7 +934,6 @@ class ServiceManager:
         matrix: list[float] | None = None,
         history_action: str | None = None,
         *,
-        pose_operation: tuple | None = None,
         history_playback: dict | None = None,
         expected_version: int | None = None,
         expected_workpiece_frame_id: str | None = None,
@@ -931,6 +941,8 @@ class ServiceManager:
         """模型位姿变换（执行模块 / 模型位姿模块）：单任务读-变-写 + 重算 PCA + 重渲染。"""
         if history_playback is None and history_action is None and (matrix is None or len(matrix) != 16):
             raise ValueError("model_transform requires a 16-element matrix")
+        with self._lock:
+            pose_operation = self._tasks[task_id].get("pose_operation")
         capture = {}
         if pose_operation is not None:
             session, number, _fingerprint = pose_operation
@@ -1053,6 +1065,81 @@ class ServiceManager:
         return self._computation.run_oneshot(
             self._requester, task_id, project, on_progress=self._report_long_task_progress,
         )
+
+    def _handle_surface_path(self, task_id, block_name, mesh_revision, workpiece_frame_id,
+                             snapshot, snapshot_digest, params):
+        manager = self._memory_manager.dynamic_memory if self._memory_manager is not None else None
+        block = manager.get_block(block_name) if manager is not None else None
+        if block is None or self._model_content is None:
+            raise StaleProjectionMesh()
+        with self._lock:
+            context = self._tasks[task_id]["request_context"]
+
+        def run():
+            from .execution.one_shot_compute.surface_path import plan_surface_path
+
+            if not self._thread_processor.has_permit(self._requester):
+                raise PermissionError("规划任务没有工件读取许可。")
+            annotation = snapshot.get("annotation_id")
+            if (snapshot.get("algorithm") != SURFACE_PATH_ALGORITHM
+                    or snapshot.get("projection_algorithm") != SOURCE_PROJECTION_ALGORITHM
+                    or snapshot.get("length_unit") != "mm" or snapshot.get("camera", {}).get("length_unit") != "mm"
+                    or not isinstance(annotation, str) or not annotation or input_digest(snapshot) != snapshot_digest):
+                raise ValueError("轨迹规划要求毫米单位和匹配的轮廓贴面快照。")
+            deadline = monotonic() + 120.
+
+            def check():
+                if self.is_cancelled(task_id):
+                    raise CancelledError()
+                if monotonic() >= deadline:
+                    raise TimeoutError("轨迹规划超过计算时限，请拆分轮廓。")
+
+            def current_mesh():
+                if block.get("workpiece_frame_id") != workpiece_frame_id:
+                    raise StaleProjectionMesh()
+                return block.get("mesh")
+
+            check()
+            with manager.guard_block_version(block_name, block, mesh_revision) as current:
+                if not current:
+                    raise StaleProjectionMesh()
+                mesh = current_mesh()
+                if mesh is None:
+                    raise ValueError("工件缺少三角网格。")
+                geometry = geometry_for(mesh)
+                scale = geometry.scale_mm if geometry is not None else None
+                if (geometry is not None and geometry.frame != workpiece_frame_id
+                        or scale is not None and (type(scale) not in (int, float) or scale != 1.)):
+                    raise ValueError(f"工件尺度 {scale!r} 与场景毫米声明冲突，请统一单位后重新贴面。")
+            reservation = self._model_content.reserve_auxiliary_memory(512 * 1024**2)
+            try:
+                self._report_long_task_progress(task_id, .1)
+                result = plan_surface_path(
+                    mesh.vertices, mesh.faces, snapshot, params, check,
+                    report_progress=lambda value: self._report_long_task_progress(task_id, value),
+                )
+                check()
+                self._report_long_task_progress(task_id, .9)
+                reservation.resize(8 * 1024**2 + result.point_count * 1024)
+                message = SurfacePathUpdated(
+                    context.get("request_id", task_id), task_id, context.get("project_id"),
+                    context.get("ui_generation", 0), block_name, mesh_revision, workpiece_frame_id,
+                    id(block), id(mesh), scale, snapshot_digest, input_digest(snapshot, content_only=True),
+                    annotation, params, result, reservation,
+                )
+                check()
+                self._begin_commit(task_id)
+                with self._lock, manager.guard_block_version(block_name, block, mesh_revision) as current:
+                    if (not current or not self._thread_processor.has_permit(self._requester)
+                            or current_mesh() is not mesh or geometry_for(mesh) != geometry):
+                        raise StaleProjectionMesh()
+                    self._display.dispatch_result(message)
+            except BaseException:
+                reservation.close()
+                raise
+
+        return self._computation.run_oneshot(self._requester, task_id, run,
+                                             on_progress=self._report_long_task_progress)
 
     def _handle_thickness_control(self, _task_id, *, session, token=None, close=False):
         if self._thickness is not None and isinstance(session, str):

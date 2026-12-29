@@ -137,6 +137,35 @@ def test_task_spec_extension_runs_through_long_task_lifecycle_and_cancel():
         service.stop()
 
 
+@pytest.mark.parametrize("params", [
+    {"history_session": "business"},
+    {"pose_operation": "x"},
+    {"history_session": "business", "operation_number": 17, "on_pose_status": "payload", "pose_operation": "x"},
+])
+def test_ordinary_long_task_keeps_pose_named_business_parameters(params):
+    future = Future()
+    events, received = [], []
+
+    def handler(task_id, **values):
+        received.append((task_id, values))
+        return future
+
+    service = ServiceManager(max_workers=1, task_specs={
+        "extension.long": TaskSpec(handler, execution_mode="long", action_id="extension.run"),
+    })
+    service.set_task_event_callback(events.append)
+    try:
+        assert service.receive_signal("ordinary", "extension.long", **params)
+        assert received == [("ordinary", params)]
+        future.set_result(None)
+        assert [event.status for event in events] == ["queued", "succeeded"]
+        assert all(event.task_id == "ordinary" and "pose_receipt" not in event.diagnostics for event in events)
+        status = service.task_status("ordinary")
+        assert status["params"] == params and "pose_operation" not in status
+    finally:
+        service.stop()
+
+
 class _CallbackRegistrationFailure:
     def add_done_callback(self, callback):
         raise RuntimeError("callback registration failed")
@@ -215,6 +244,7 @@ def test_default_task_registry_has_all_current_kinds():
         "model.pose.redo", "config_apply", "model.pose.history.apply",
         "model.pose.history.query", "model.pose.history.ack", "model.pose.history.close",
         "model.display.control",
+        "thickness_import", "thickness_generate", "thickness_control", "surface_path",
     }
     assert set(service._task_specs()) == expected
 
